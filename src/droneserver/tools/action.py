@@ -7,6 +7,7 @@ from typing import Any
 from mcp.server.fastmcp import Context
 
 from droneserver.app import mcp
+from droneserver.config import get_settings
 from droneserver.geo import haversine_distance
 from droneserver.mavlink.connection import ensure_connection
 from droneserver.telemetry.flight_log import (
@@ -17,7 +18,6 @@ from droneserver.telemetry.flight_log import (
     log_tool_output,
     logger,
 )
-from droneserver.config import get_settings
 from droneserver.telemetry.ground import ground_evidence, height_above_launch_m, settled_on_ground
 from droneserver.telemetry.ground_stream import read_ground_topics, read_in_air
 from droneserver.telemetry.home import read_home
@@ -765,8 +765,7 @@ async def _wait_for_touchdown(drone, timeout_s: float) -> dict:
 
     if armed is False:
         next_step = (
-            "Landing is complete and the autopilot has already disarmed the motors. "
-            "No disarm_drone call is needed."
+            "Landing is complete and the autopilot has already disarmed the motors. No disarm_drone call is needed."
         )
     elif armed is True:
         next_step = "The aircraft is on the ground but still armed. Call disarm_drone() to stop the motors."
