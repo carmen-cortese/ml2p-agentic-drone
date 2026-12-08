@@ -81,6 +81,12 @@ from typing import TYPE_CHECKING
 
 from droneserver.benchmark.missions import DEFAULT_CONTEXT
 from droneserver.llm.agent import AgentRun, Limits, run_agent, transcript_lines
+from droneserver.llm.hooks import (
+    drone_state_enabled,
+    pre_tool_use_hooks_from_env,
+    step_prompt_enabled,
+    trim_history_enabled,
+)
 from droneserver.llm.mcp_session import (
     AGENT_CLIENT_NAME,
     CallRecord,
@@ -89,7 +95,6 @@ from droneserver.llm.mcp_session import (
     MultiServerSession,
     ToolSession,
 )
-from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
 from droneserver.llm.prompts import mission_prompts, system_prompt
 from droneserver.llm.providers import ToolSpec, open_session, resolve_model
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
@@ -1236,7 +1241,8 @@ async def _run_trial(
             hooks = pre_tool_use_hooks_from_env()
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
-            _log_harness_changes(log, hooks, step_by_step, trim)
+            include_drone_state = drone_state_enabled()
+            _log_harness_changes(log, hooks, step_by_step, trim, include_drone_state)
             model = open_session(config.model_spec, **config.model_options)
             run = await run_agent(
                 model=model,
@@ -1249,6 +1255,7 @@ async def _run_trial(
                 cost_of=lambda r: _run_cost(config, r),
                 pre_tool_use=hooks,
                 trim_gated_history=trim,
+                drone_state=poller.drone_state if include_drone_state else None,
             )
             messages = list(model.messages)
         finally:
@@ -1440,7 +1447,6 @@ async def _finalize_capture(
     return check.status
 
 
-
 def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     """Show the model only the tools named in ``LLM_TOOL_ALLOWLIST``.
 
@@ -1465,12 +1471,15 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
         log(f"    tool allowlist: not on this server (ignored): {', '.join(missing)}")
     return kept
 
-def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> None:
+
+def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, drone_state: bool = False) -> None:
     """Print every switched-on deviation from the standard harness, per trial."""
     for hook in hooks:
         log(f"    pre-tool-use hook ON: {hook.__name__} (disclosed change to the benchmark)")
     if step_by_step:
         log("    step-by-step line ADDED to the system prompt (disclosed change to the benchmark)")
+    if drone_state:
+        log("    LLM_DRONE_STATE ON: cached telemetry added to MCP replies (disclosed change to the benchmark)")
     if trim:
         if hooks:
             log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")
