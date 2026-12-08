@@ -16,12 +16,14 @@ import pytest
 from droneserver.llm.agent import run_agent, transcript_lines
 from droneserver.llm.hooks import one_call_per_turn, pre_tool_use_hooks_from_env, trim_history_enabled
 from droneserver.llm.mcp_session import CallRecord
-from droneserver.llm.prompts import SYSTEM_PROMPT, STEP_PARAGRAPH, system_prompt
+from droneserver.llm.prompts import STEP_PARAGRAPH, SYSTEM_PROMPT, system_prompt
 from droneserver.llm.providers import AnthropicSession, ModelTurn, OpenAICompatibleSession, ToolCall, ToolSpec
 from droneserver.llm.runner import _log_event
 
-TOOLS = [ToolSpec(name=n, description=n, parameters={"type": "object", "properties": {}}) for n in
-         ("arm_drone", "takeoff", "land", "disarm_drone", "get_position")]
+TOOLS = [
+    ToolSpec(name=n, description=n, parameters={"type": "object", "properties": {}})
+    for n in ("arm_drone", "takeoff", "land", "disarm_drone", "get_position")
+]
 
 
 def _call(i: int, name: str) -> ToolCall:
@@ -68,17 +70,23 @@ class FakeServer:
     async def call(self, name, arguments, turn, seq, timeout_s):
         self.sent.append(name)
         result = {"status": "success"}
-        return result, CallRecord(turn=turn, seq=seq, tool=name, arguments=arguments,
-                                  started_at=0.0, wall_ms=1.0, status="success", result=result)
+        return result, CallRecord(
+            turn=turn,
+            seq=seq,
+            tool=name,
+            arguments=arguments,
+            started_at=0.0,
+            wall_ms=1.0,
+            status="success",
+            result=result,
+        )
 
 
 def _fly(hooks, trim=False):
     batch = [_call(1, "arm_drone"), _call(2, "takeoff"), _call(3, "land"), _call(4, "disarm_drone")]
     model = ScriptedModel([_turn(batch), _turn([], "MISSION COMPLETE")])
     server = FakeServer()
-    run = asyncio.run(
-        run_agent(model, server, TOOLS, "sys", "user", pre_tool_use=hooks, trim_gated_history=trim)
-    )
+    run = asyncio.run(run_agent(model, server, TOOLS, "sys", "user", pre_tool_use=hooks, trim_gated_history=trim))
     return run, model, server
 
 
@@ -97,7 +105,9 @@ def test_gate_sends_only_the_first_call_and_answers_the_rest():
         assert result["status"] == "not_executed"
         assert "NOT EXECUTED" in result["error"] and "arm_drone" in result["error"]
     assert [(g.seq, g.tool, g.rule) for g in run.gated] == [
-        (2, "takeoff", "one_call_per_turn"), (3, "land", "one_call_per_turn"), (4, "disarm_drone", "one_call_per_turn")
+        (2, "takeoff", "one_call_per_turn"),
+        (3, "land", "one_call_per_turn"),
+        (4, "disarm_drone", "one_call_per_turn"),
     ]
     # Gated calls are not counted as attempted calls.
     assert [c.tool for c in run.calls] == ["arm_drone"]

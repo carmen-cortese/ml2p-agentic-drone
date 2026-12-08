@@ -611,6 +611,9 @@ class McpTelemetryPoller:
     #: Read armed/in-air state on every Nth cycle (see the class docstring).
     FULL_SAMPLE_EVERY = 4
 
+    #: Limit the age of state presented to the model, even between full polls.
+    DRONE_STATE_MAX_AGE_S = 3.0
+
     #: How long :meth:`stop` waits for the polling task to wind itself up.
     STOP_TIMEOUT_S = 30.0
     #: The same, when a closing full sample was asked for: that is three tool
@@ -622,6 +625,7 @@ class McpTelemetryPoller:
         self.session = LiveMCPSession(url, api_key, client_name=RECORDER_CLIENT_NAME, client_version="2")
         self.interval_s = interval_s
         self.samples: list[TelemetrySample] = []
+        self._latest_full_sample: TelemetrySample | None = None
         self.errors = 0
         self._cycle = 0
         self._task: asyncio.Task | None = None
@@ -645,6 +649,7 @@ class McpTelemetryPoller:
         self._started.clear()
         self._start_error = None
         self._final_sample = False
+        self._latest_full_sample = None
         self._task = asyncio.create_task(self._run())
         await self._started.wait()
         if self._start_error is not None:
@@ -701,6 +706,13 @@ class McpTelemetryPoller:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
 
+    def drone_state(self) -> dict[str, bool | float | None]:
+        """Read the last full poll from memory without sharing the MCP session."""
+        sample = self._latest_full_sample
+        if sample is not None and 0 <= time.time() - sample.t <= self.DRONE_STATE_MAX_AGE_S:
+            return {"sampled_at_unix_s": round(sample.t, 3), "armed": sample.armed, "in_air": sample.in_air}
+        return {"sampled_at_unix_s": None, "armed": None, "in_air": None}
+
     async def sample_once(self, full: bool = True) -> TelemetrySample | None:
         sample = TelemetrySample(t=time.time())
         try:
@@ -713,11 +725,14 @@ class McpTelemetryPoller:
                 sample.absolute_altitude_m = p.get("absolute_altitude_m")
             if full:
                 armed = await self.session.call_raw("get_armed", {}, 30)
-                if armed.get("status") == "success":
-                    sample.armed = bool(armed.get("armed"))
+                armed_value = armed.get("armed")
+                if armed.get("status") == "success" and isinstance(armed_value, bool):
+                    sample.armed = armed_value
                 in_air = await self.session.call_raw("get_in_air", {}, 30)
-                if in_air.get("status") == "success":
-                    sample.in_air = bool(in_air.get("in_air", in_air.get("is_in_air")))
+                in_air_value = in_air.get("in_air", in_air.get("is_in_air"))
+                if in_air.get("status") == "success" and isinstance(in_air_value, bool):
+                    sample.in_air = in_air_value
+                self._latest_full_sample = sample
         except Exception:
             self.errors += 1
             return None

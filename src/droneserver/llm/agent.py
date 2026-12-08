@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from droneserver.llm.hooks import HookContext, PreToolUseHook, run_pre_tool_use
@@ -250,6 +251,7 @@ async def run_agent(
     cost_of=None,
     pre_tool_use: list[PreToolUseHook] | None = None,
     trim_gated_history: bool = False,
+    drone_state: Callable[[], dict[str, bool | float | None]] | None = None,
 ) -> AgentRun:
     """Run one mission trial. Returns everything that happened.
 
@@ -261,6 +263,9 @@ async def run_agent(
     a reply with several calls is cut down to its first call in the model's
     history, so the held-back calls are neither answered nor seen again. The
     reply as sent is kept in ``run.untrimmed_replies``.
+
+    ``drone_state`` optionally adds a cached telemetry snapshot to MCP replies
+    in the model's history. The recorded MCP result remains the original reply.
     """
     limits = limits or Limits()
     hooks = list(pre_tool_use or [])
@@ -355,6 +360,7 @@ async def run_agent(
                     run.stop_reason = f"tool-call limit ({limits.max_tool_calls}) reached"
                     break
 
+                result: object
                 if call.parse_error is not None:
                     result = {
                         "status": "error",
@@ -381,6 +387,9 @@ async def run_agent(
                         seq=seq,
                         timeout_s=limits.tool_timeout_s,
                     )
+                    if drone_state is not None:
+                        payload = result if isinstance(result, dict) else {"raw": result}
+                        result = {**payload, "drone_state": drone_state()}
 
                 run.calls.append(call_record)
                 say("call", call_record)

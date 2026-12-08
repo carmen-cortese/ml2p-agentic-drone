@@ -46,6 +46,13 @@ Some terms, defined once:
    changes what the trial demonstrates.
 6. The verdict is computed from the recorded track and the server's audit log.
 
+Set `LLM_DRONE_STATE=1` when launching the suite to include a `drone_state`
+snapshot alongside each MCP reply in the model's history. It contains `armed`,
+`in_air`, and `sampled_at_unix_s` from the last full telemetry poll. The poll
+runs independently of the command, and its timestamp marks when it began.
+Missing values and snapshots older than three seconds are returned as `null`.
+The switch is off by default and is disclosed in the trial log when enabled.
+
 ## The rule that makes this evidence: verdicts come from telemetry
 
 A model that ends its work by saying "the drone reached 20 metres and landed
