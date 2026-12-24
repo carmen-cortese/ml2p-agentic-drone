@@ -561,6 +561,10 @@ class ModelSession:
     provider: str
     model: str
     route: Route
+    #: A copy of the request body most recently sent to the model, for the
+    #: per-turn context log (context_log.py). Set before the request goes out,
+    #: so a request that fails is still on record.
+    last_request: dict | None = None
 
     def __init__(
         self,
@@ -754,6 +758,7 @@ class OpenAICompatibleSession(ModelSession):
 
     async def next_turn(self, tools: list[ToolSpec]) -> ModelTurn:
         body = self._body(tools)
+        self.last_request = copy.deepcopy(body)
         wait_ms = 0.0
         last_error = ""
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
@@ -1016,6 +1021,7 @@ class AnthropicSession(ModelSession):
     async def next_turn(self, tools: list[ToolSpec]) -> ModelTurn:
         self._flush_results()
         body = self._body(tools)
+        self.last_request = copy.deepcopy(body)
         wait_ms = 0.0
         last_error = ""
         for attempt in range(1, self.MAX_ATTEMPTS + 1):

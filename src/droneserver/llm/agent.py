@@ -39,6 +39,7 @@ small and also reported.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Callable
@@ -51,8 +52,10 @@ from droneserver.llm.providers import (
     ModelTurn,
     ProviderAuthError,
     ProviderQuotaError,
+    ToolCall,
     ToolSpec,
 )
+from droneserver.llm.state_context import StateContext
 
 
 @dataclass
@@ -148,6 +151,10 @@ class AgentRun:
     #: The model's replies exactly as sent, for turns whose history was cut to
     #: one call (``LLM_GATE_TRIM_HISTORY=1``). Keyed by turn number.
     untrimmed_replies: dict[int, dict] = field(default_factory=dict)
+    #: With ``LLM_STATE_CONTEXT=1`` every request is rebuilt, so the session's
+    #: history holds only the last one. This keeps the whole conversation for
+    #: the transcript: each state message, each reply and each tool result.
+    conversation: list[dict] = field(default_factory=list)
     stop_reason: str = ""
     final_text: str = ""
     started_at: float = 0.0
@@ -252,6 +259,8 @@ async def run_agent(
     pre_tool_use: list[PreToolUseHook] | None = None,
     trim_gated_history: bool = False,
     drone_state: Callable[[], dict[str, bool | float | None]] | None = None,
+    on_context: Callable[[int, dict | None, dict | None, ModelTurn | None], None] | None = None,
+    state_context: StateContext | None = None,
 ) -> AgentRun:
     """Run one mission trial. Returns everything that happened.
 
@@ -266,6 +275,17 @@ async def run_agent(
 
     ``drone_state`` optionally adds a cached telemetry snapshot to MCP replies
     in the model's history. The recorded MCP result remains the original reply.
+
+    ``on_context`` is called once per turn with the turn number, the request
+    body exactly as sent to the model, the model's verbatim reply message and
+    the parsed turn (the last two are None if the request failed). It only
+    observes; see context_log.py.
+
+    ``state_context`` (``LLM_STATE_CONTEXT=1``): instead of the growing
+    conversation, every request is the system prompt plus one message rebuilt
+    from scratch - the mission, the drone's state read just before sending,
+    and a log of the actions so far. Earlier replies, their reasoning and raw
+    tool replies are not sent again. See state_context.py.
     """
     limits = limits or Limits()
     hooks = list(pre_tool_use or [])
@@ -276,6 +296,8 @@ async def run_agent(
     say = on_event or (lambda *a, **k: None)
 
     model.start(system_prompt, user_prompt)
+    if state_context is not None and state_context.started_at is None:
+        state_context.started_at = run.started_at
     turn_index = 0
     try:
         while True:
@@ -299,7 +321,21 @@ async def run_agent(
                     break
 
             turn_index += 1
-            turn: ModelTurn = await model.next_turn(tools)
+            if state_context is not None:
+                # A fresh request: nothing from earlier turns but what the
+                # state message itself says.
+                message = await state_context.render(run)
+                model.start(system_prompt, message)
+                run.conversation.append({"role": "user", "content": message})
+            try:
+                turn: ModelTurn = await model.next_turn(tools)
+            except BaseException:
+                _report_context(on_context, model, turn_index, None)
+                raise
+            _report_context(on_context, model, turn_index, turn)
+            if state_context is not None:
+                reply = (getattr(model, "messages", None) or [None])[-1]
+                run.conversation.append(copy.deepcopy(reply) if isinstance(reply, dict) else {"role": "assistant"})
             record = TurnRecord(
                 index=turn_index,
                 resolved_model=turn.resolved_model,
@@ -351,8 +387,12 @@ async def run_agent(
                         run.gated.append(gated)
                         say("gated", gated)
                         if not removed:
-                            model.record_tool_result(
-                                call, {"status": "not_executed", "rule": decision.rule, "error": decision.reason}
+                            _answer(
+                                model,
+                                run,
+                                state_context,
+                                call,
+                                {"status": "not_executed", "rule": decision.rule, "error": decision.reason},
                             )
                         continue
 
@@ -393,7 +433,7 @@ async def run_agent(
 
                 run.calls.append(call_record)
                 say("call", call_record)
-                model.record_tool_result(call, result)
+                _answer(model, run, state_context, call, result)
 
             if run.stop_reason:
                 break
@@ -422,6 +462,46 @@ async def run_agent(
     return run
 
 
+def _answer(model, run: AgentRun, state_context, call: ToolCall, result: object) -> None:
+    """Give a tool result back: into the model's history, or (state context) the record.
+
+    With the state context the next request is rebuilt from scratch and
+    carries the result in its action log, so the session's history is not
+    touched; the result is kept in ``run.conversation`` for the transcript.
+    """
+    if state_context is None:
+        model.record_tool_result(call, result)
+        return
+    content = result if isinstance(result, str) else json.dumps(result, default=str)
+    run.conversation.append({"role": "tool", "tool_call_id": call.call_id, "name": call.name, "content": content})
+
+
+def _report_context(on_context, model, turn_index: int, turn: ModelTurn | None) -> None:
+    """Hand the turn's request and reply to the context log, if there is one.
+
+    Copies are taken here, before the loop answers tool calls or trims the
+    history, so the log shows the reply as the model sent it.
+    """
+    if on_context is None:
+        return
+    try:
+        request = getattr(model, "last_request", None)
+        reply = None
+        if turn is not None:
+            messages = getattr(model, "messages", None) or []
+            reply = messages[-1] if messages else None
+            if not isinstance(reply, dict) or reply.get("role") != "assistant":
+                # No verbatim message to show: describe the parsed reply instead.
+                reply = {
+                    "role": "assistant",
+                    "content": turn.text,
+                    "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in turn.tool_calls],
+                }
+        on_context(turn_index, copy.deepcopy(request), copy.deepcopy(reply), turn)
+    except Exception:  # noqa: BLE001 - observing a turn must never end it
+        pass
+
+
 def _client_side(turn: int, seq: int, tool: str, arguments: dict, why: str, result: dict) -> CallRecord:
     """A call the harness answered itself because it could not be sent at all."""
     return CallRecord(
@@ -448,6 +528,7 @@ def transcript_lines(run: AgentRun, model_messages: list) -> str:
     in a cross-model comparison.
     """
     out: list[str] = []
+    seen_request = False
     for message in model_messages:
         role = message.get("role", "?")
         content = message.get("content")
@@ -465,7 +546,11 @@ def transcript_lines(run: AgentRun, model_messages: list) -> str:
                 for block in results:
                     out.append(f"**Result**\n\n```json\n{_pretty(block.get('content'))}\n```\n")
             else:
-                out.append("### Operator request\n\n> " + _as_text(content).replace("\n", "\n> ") + "\n")
+                # Only LLM_STATE_CONTEXT sends more than one plain user message:
+                # the state message rebuilt for each turn (state_context.py).
+                heading = "State message sent to the model" if seen_request else "Operator request"
+                seen_request = True
+                out.append(f"### {heading}\n\n> " + _as_text(content).replace("\n", "\n> ") + "\n")
             continue
 
         if role == "tool":  # OpenAI's shape: one message per result

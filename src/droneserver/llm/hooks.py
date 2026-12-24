@@ -100,6 +100,11 @@ def one_call_per_turn_enabled() -> bool:
     return _env_flag("LLM_ONE_CALL_PER_TURN")
 
 
+def state_context_enabled() -> bool:
+    """``LLM_STATE_CONTEXT=1`` rebuilds every request from the drone's state (state_context.py)."""
+    return _env_flag("LLM_STATE_CONTEXT")
+
+
 def drone_state_enabled() -> bool:
     """``LLM_DRONE_STATE=1`` adds observed drone state to model-facing MCP replies."""
     return _env_flag("LLM_DRONE_STATE")

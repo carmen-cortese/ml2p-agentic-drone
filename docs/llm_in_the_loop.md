@@ -53,6 +53,47 @@ runs independently of the command, and its timestamp marks when it began.
 Missing values and snapshots older than three seconds are returned as `null`.
 The switch is off by default and is disclosed in the trial log when enabled.
 
+Set `LLM_STATE_CONTEXT=1` to give the model the present instead of a
+transcript. Normally every request carries the whole conversation so far:
+every earlier reply, with its reasoning, and every raw tool reply. With this
+switch, each request is rebuilt from scratch as the unchanged system prompt
+plus one message containing, in this order:
+
+- the operator's mission, word for word, under a heading that says it was
+  given at T+00:00 and where the drone was then ("at the launch point on the
+  ground"). Because the mission is repeated every turn, the heading also says
+  that "now" or "here" in it mean that moment and place;
+- the actions so far, each with its time since the mission started and its
+  outcome (shortened), refusals with their rule and reason;
+- the latest result in full, and the model's own last visible note, if any;
+- the drone's state, read just before the request is sent: armed, in the air,
+  height above home, and position as metres north/south and east/west of the
+  launch point ("60.0 m north and 0.0 m east of the launch point"). Each
+  says how long it has been that way ("in the air: yes (for 4 min 24 s)",
+  "within 1 m of this height for 4 min 16 s"), measured from the flight
+  recorder's samples;
+- the time now, the last call, and the last call that was not a `get_` query,
+  each with how long ago it was sent.
+
+The mission and the action log come first because they only grow, so the
+model server can reuse them from its prompt cache; only the part from the
+latest result down is read again each turn. The "for how long" figures are
+there because a 4B model held at 20 m never worked out from the timestamps
+that its ten-second hold was long finished. The mission heading is there
+because a T2 run on 2026-12-23 ("60 metres due north of where it is standing
+now") read "now" as each new turn and added another 60 m every turn until the
+geofence stopped it at 360 m.
+
+Earlier replies, their reasoning and earlier raw tool replies are never sent
+again. The tools, the tool list and the safety layer are unchanged. The
+transcript still records every state message, reply and tool result, and the
+context log shows each turn's state message.
+
+This switch was added after a local Qwen3-4B-Thinking run of T1 looped for 37
+minutes. The drone disarmed itself on the ground while the model thought, and
+the model kept reasoning from a minutes-old "armed: true" reply. It is off by
+default and disclosed in the trial log when on. Code: `state_context.py`.
+
 ## The rule that makes this evidence: verdicts come from telemetry
 
 A model that ends its work by saying "the drone reached 20 metres and landed
@@ -278,8 +319,31 @@ One directory per run:
 | `telemetry/<mission>_t<n>.csv` | the flight recorder's track — the ground truth behind every verdict |
 | `transcripts/<mission>_t<n>.md` | the whole conversation, readable |
 | `transcripts/<mission>_t<n>.jsonl` | the same, machine-readable |
+| `context/<mission>_t<n>.md` | what the model was sent on every turn, then its reply (see below) |
+| `context/<mission>_t<n>.jsonl` | every full request body, one line per turn |
 | `audit_slice.csv` | the server's own log for the run window |
 | `summary.md` | the human-readable report |
+
+**The context log is for debugging the harness.** The transcript is rendered
+once, from the final history, so it does not always show what the model saw on
+a given turn: `LLM_GATE_TRIM_HISTORY` rewrites earlier replies,
+`LLM_DRONE_STATE` adds state to tool replies, and `LLM_TOOL_ALLOWLIST` narrows
+the tool list. The context log saves the request body exactly as it was sent
+on each turn: system prompt, every message, every tool schema and the sampling
+settings. It also saves the model's reply word for word, including any
+reasoning field the provider returns.
+
+- **The `.md` file** shows, per turn, only what was added since the previous
+  turn. Tool schemas and request settings are printed in full once, then again
+  only if they change. The header records the client-side `LLM_*` switches.
+- **The `.jsonl` file** holds every full request, so nothing is summarised.
+
+Both files are written after every turn, so a trial that crashes or hangs still
+leaves everything up to its last request; a request that failed is logged with
+no reply. Logging never changes what the model is sent, and a log that cannot
+be written does not stop a trial. API keys travel in HTTP headers, not in the
+body, so none are logged. The log is always on and is not part of the
+`--capture` bundle.
 
 ## Results: a language model flew the drone
 

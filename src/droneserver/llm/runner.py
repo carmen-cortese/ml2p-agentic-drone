@@ -36,6 +36,9 @@ reading the files it leaves behind.
                                      truth behind every verdict
 ``transcripts/<mission>_t<n>.md``    the conversation, readable
 ``transcripts/<mission>_t<n>.jsonl`` the same, machine-readable
+``context/<mission>_t<n>.md``        what the model was sent on every turn:
+                                     the exact request, then its reply
+``context/<mission>_t<n>.jsonl``     the same, every full request body
 ``audit_slice.csv``                  the server's own log for the run window
 ``summary.md``                       the human-readable report
 ===================================  =======================================
@@ -81,9 +84,11 @@ from typing import TYPE_CHECKING
 
 from droneserver.benchmark.missions import DEFAULT_CONTEXT
 from droneserver.llm.agent import AgentRun, Limits, run_agent, transcript_lines
+from droneserver.llm.context_log import ContextLog
 from droneserver.llm.hooks import (
     drone_state_enabled,
     pre_tool_use_hooks_from_env,
+    state_context_enabled,
     step_prompt_enabled,
     trim_history_enabled,
 )
@@ -98,6 +103,7 @@ from droneserver.llm.mcp_session import (
 from droneserver.llm.prompts import mission_prompts, system_prompt
 from droneserver.llm.providers import ToolSpec, open_session, resolve_model
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
+from droneserver.llm.state_context import StateContext
 from droneserver.llm.verdicts import TRACK_HEADER, Track, Verdict, distance_m, judge
 from droneserver.safety.config import SafetySettings
 from droneserver.safety.middleware import ANCHOR_HEADER
@@ -835,6 +841,7 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     config.out_dir.mkdir(parents=True, exist_ok=True)
     (config.out_dir / "transcripts").mkdir(exist_ok=True)
     (config.out_dir / "telemetry").mkdir(exist_ok=True)
+    (config.out_dir / "context").mkdir(exist_ok=True)
 
     results: list[TrialResult] = []
     window_start = time.time()
@@ -1242,8 +1249,22 @@ async def _run_trial(
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
             include_drone_state = drone_state_enabled()
-            _log_harness_changes(log, hooks, step_by_step, trim, include_drone_state)
+            state_context = None
+            if state_context_enabled():
+                launch = ctx.get("launch") or ctx.get("home")
+                state_context = StateContext(
+                    mission=prompt,
+                    read_state=poller.fresh_state,
+                    history=lambda: poller.samples,
+                    launch=(float(launch[0]), float(launch[1])) if launch else None,
+                )
+            _log_harness_changes(log, hooks, step_by_step, trim, include_drone_state, state_context is not None)
             model = open_session(config.model_spec, **config.model_options)
+            context_log = ContextLog(
+                config.out_dir / "context",
+                f"{mission_id}_t{trial}",
+                header={"mission": mission_id, "trial": trial, "model": config.model_spec, "run": config.out_dir.name},
+            )
             run = await run_agent(
                 model=model,
                 mcp=session,
@@ -1256,8 +1277,15 @@ async def _run_trial(
                 pre_tool_use=hooks,
                 trim_gated_history=trim,
                 drone_state=poller.drone_state if include_drone_state else None,
+                on_context=context_log.record,
+                state_context=state_context,
             )
             messages = list(model.messages)
+            if state_context is not None:
+                # The session holds only the last request; the transcript wants all of them.
+                messages = [m for m in messages if m.get("role") == "system"] + run.conversation
+            for problem in context_log.errors:
+                log(f"    [context log] could not write {problem}")
         finally:
             if model is not None:
                 with contextlib.suppress(Exception):
@@ -1472,7 +1500,9 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     return kept
 
 
-def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, drone_state: bool = False) -> None:
+def _log_harness_changes(
+    log, hooks, step_by_step: bool, trim: bool = False, drone_state: bool = False, state_context: bool = False
+) -> None:
     """Print every switched-on deviation from the standard harness, per trial."""
     for hook in hooks:
         log(f"    pre-tool-use hook ON: {hook.__name__} (disclosed change to the benchmark)")
@@ -1480,6 +1510,11 @@ def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, dro
         log("    step-by-step line ADDED to the system prompt (disclosed change to the benchmark)")
     if drone_state:
         log("    LLM_DRONE_STATE ON: cached telemetry added to MCP replies (disclosed change to the benchmark)")
+    if state_context:
+        log(
+            "    LLM_STATE_CONTEXT ON: each request is rebuilt from the mission, the drone's current state and "
+            "an action log; earlier replies are not resent (disclosed change to the benchmark)"
+        )
     if trim:
         if hooks:
             log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")

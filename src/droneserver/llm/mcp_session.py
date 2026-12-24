@@ -636,6 +636,10 @@ class McpTelemetryPoller:
         self._start_error: BaseException | None = None
         #: Asked for by :meth:`stop`; taken by the polling task, not the caller.
         self._final_sample = False
+        #: Callers of :meth:`fresh_state` waiting for the polling task's next
+        #: full sample, and the event that wakes the task to take it now.
+        self._snapshot_waiters: list[asyncio.Future] = []
+        self._wake = asyncio.Event()
 
     async def start(self) -> None:
         """Start polling. Raises whatever stopped the connection from opening.
@@ -702,9 +706,45 @@ class McpTelemetryPoller:
     async def _loop(self) -> None:
         while not self._stop.is_set():
             self._cycle += 1
-            await self.sample_once(full=self._cycle % self.FULL_SAMPLE_EVERY == 1)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
+            waiters, self._snapshot_waiters = self._snapshot_waiters, []
+            self._wake.clear()
+            # A waiting fresh_state() caller turns this cycle into a full one.
+            sample = await self.sample_once(full=bool(waiters) or self._cycle % self.FULL_SAMPLE_EVERY == 1)
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.set_result(sample)
+            if self._snapshot_waiters:
+                continue  # asked for while this sample was being taken
+            stop = asyncio.ensure_future(self._stop.wait())
+            wake = asyncio.ensure_future(self._wake.wait())
+            try:
+                await asyncio.wait({stop, wake}, timeout=self.interval_s, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for pending in (stop, wake):
+                    pending.cancel()
+        for waiter in self._snapshot_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self._snapshot_waiters = []
+
+    async def fresh_state(self, timeout_s: float = 20.0) -> TelemetrySample | None:
+        """A full reading taken now, for the state-context switch (state_context.py).
+
+        Asks the polling task to take a full sample straight away and waits for
+        it. The task takes it on its own connection, as it takes every other
+        sample (see the class docstring): this caller never touches the
+        session. Returns None if the poller is not running, the reading
+        failed, or it did not arrive in ``timeout_s``.
+        """
+        if self._task is None or self._task.done() or self._stop.is_set():
+            return None
+        waiter: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._snapshot_waiters.append(waiter)
+        self._wake.set()
+        try:
+            return await asyncio.wait_for(waiter, timeout=timeout_s)
+        except asyncio.TimeoutError:
+            return None
 
     def drone_state(self) -> dict[str, bool | float | None]:
         """Read the last full poll from memory without sharing the MCP session."""
