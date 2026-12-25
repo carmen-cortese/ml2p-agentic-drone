@@ -36,6 +36,7 @@ reading the files it leaves behind.
                                      truth behind every verdict
 ``transcripts/<mission>_t<n>.md``    the conversation, readable
 ``transcripts/<mission>_t<n>.jsonl`` the same, machine-readable
+``run.json``                         how the run was set up (see run_record.py)
 ``audit_slice.csv``                  the server's own log for the run window
 ``energy.csv``                       with ``--power-logger``: one row per trial,
                                      energy by part (see energy.py)
@@ -106,6 +107,7 @@ from droneserver.llm.mcp_session import (
 )
 from droneserver.llm.prompts import mission_prompts, system_prompt
 from droneserver.llm.providers import ToolSpec, open_session, resolve_model
+from droneserver.llm.run_record import RunRecord, land_waited
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
 from droneserver.llm.stop import StopControl, TrialStopped
 from droneserver.llm.verdicts import TRACK_HEADER, Track, Verdict, distance_m, judge
@@ -856,6 +858,14 @@ async def _read_parameter(harness: LiveMCPSession, name: str, attempts: int = 4)
     return None
 
 
+async def _read_disarm_delay(harness: LiveMCPSession) -> float | None:
+    """ArduPilot's DISARM_DELAY, for the record only: no other autopilot has it."""
+    try:
+        return await _read_parameter(harness, "DISARM_DELAY", attempts=1)
+    except Exception:  # noqa: BLE001 - not worth a run
+        return None
+
+
 # ------------------------------------------------------------------ the suite
 
 
@@ -901,6 +911,8 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     #: The trial that is in the air right now, so that a crash can say which one
     #: it lost. ``None`` between trials.
     in_flight: tuple[str, int] | None = None
+    record = RunRecord(config, route, _utc(window_start), log)
+    record.save()
     #: What ended the run, if anything other than running out of missions.
     crash: BaseException | None = None
 
@@ -958,6 +970,9 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 f"telemetry-scope key (--recorder-api-key)."
             )
 
+        with config.stop.interruptible():
+            record.update("drone_server", disarm_delay_s=await _read_disarm_delay(harness))
+
         for mission_id in config.missions:
             # T6 is skipped unless a Maps server has been wired in for it.
             if mission_id in SKIPPED and not (mission_id == "T6" and config.maps_url):
@@ -995,7 +1010,7 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 config.stop.new_trial()
                 in_flight = (mission_id, trial)
                 result = await _run_trial(
-                    config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, pace_until
+                    config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, record, pace_until
                 )
                 for attempt in range(config.link_retries):
                     if not result.link_failure or config.stop.stop_trial:
@@ -1016,7 +1031,7 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                     # happened on the first attempt, and this retry exists to
                     # recover a broken link, not a spent rate-limit budget.
                     result = await _run_trial(
-                        config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, 0.0
+                        config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, record, 0.0
                     )
                     result.harness_intervened = (
                         f"{result.harness_intervened}; " if result.harness_intervened else ""
@@ -1265,6 +1280,7 @@ async def _run_trial(
     trial: int,
     agent_version: str,
     log,
+    record: RunRecord,
     pace_until: float = 0.0,
 ) -> TrialResult:
     log(f"[{_utc()}] START {mission_id} trial {trial}/{config.trials}")
@@ -1375,6 +1391,9 @@ async def _run_trial(
             await session.__aenter__()
             tools: list[ToolSpec] = await session.list_tools()
             tools = _apply_tool_allowlist(tools, log)
+            if record.data["tools_shown"] is None and mission_id != "T6":  # T6 may add map tools
+                record.data["tools_shown"] = [t.name for t in tools]
+                record.save()
             hooks = pre_tool_use_hooks_from_env()
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
@@ -1444,6 +1463,8 @@ async def _run_trial(
         )
         energy = account(samples, times)
         _write_power_samples(config, mission_id, trial, samples, log)
+    if (waited := land_waited(run.calls)) is not None:
+        record.update("drone_server", land_waits_for_ground=waited)
     extra["model_claim"] = run.model_claim
     # Calls a pre-tool-use hook held back (hooks.py). Zero unless one is on.
     extra["calls_not_executed_by_gate"] = len(run.gated)
