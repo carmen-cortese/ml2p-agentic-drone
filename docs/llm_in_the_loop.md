@@ -473,6 +473,38 @@ whose calls fail at the link layer is labelled `LINK`, kept out of the pass
 rate, and listed separately. Scoring a model as failing because its backend
 vanished would be a fabricated result.
 
+### Trials that are cut off or stopped by hand
+
+A slow model that ran out of time has not been shown to be unable to fly, so
+two more labels are kept out of the pass rate. Their counts are printed beside
+it: a model with many of them may be slow, or stuck.
+
+| Label | Meaning |
+|---|---|
+| `CUTOFF` | The trial hit a harness limit (turns, tool calls, time, tokens, cost, or no model reply within `--model-timeout-s`) before the mission was met. If it was already met, the trial stays `PASS`. |
+| `STOPPED` | The operator stopped it. |
+
+Both keep their transcript, telemetry and counts, and `stop_reason` says what
+ended them. Runs made before these labels existed recorded a cut-off trial as
+`FAIL`; its `stop_reason` tells it apart.
+
+| Signal | What happens |
+|---|---|
+| Ctrl-C | This trial only: land, save, start the next one |
+| Ctrl-C again in the same trial | Land, save, end the run (exit code 6) |
+| `kill` (SIGTERM) | The same, at once |
+
+A stop cancels the request to the model immediately, gives a tool call already
+on its way ten seconds, and never interrupts the landing. The wrapper scripts
+pass all of these on, and stop their campaign on exit code 6. When piping the
+harness yourself, use `tee -i`: plain `tee` dies of the same Ctrl-C and takes
+the rest of the log with it.
+
+`missions.csv` is rewritten as each trial finishes, so a run that is killed
+keeps its finished rows. Its `longest_identical_calls` column is the longest run
+of consecutive calls with the same name and arguments. It is a record only:
+polling a landing repeats calls too, so nothing is ever stopped for it.
+
 ### A restarted autopilot has no home position
 
 A freshly restarted ArduPilot SITL does not publish a home position until it
