@@ -965,6 +965,10 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 in_flight = None
                 results.append(result)
                 _record_spend(config, result, log)
+                try:
+                    _write_missions_csv(config, results, route)
+                except OSError as e:  # written again at the end of the run
+                    log(f"[{_utc()}] could not update missions.csv: {e}")
 
                 # How long the NEXT trial must wait for this one's critical-tier
                 # calls to drain out of the rate-limit window. 0 for the many
@@ -1630,14 +1634,15 @@ def _cost(config: SuiteConfig, run: AgentRun) -> float | None:
     return None if config.price is None else _run_cost(config, run)
 
 
-def _write_outputs(
-    config: SuiteConfig, results: list[TrialResult], ctx: dict, route, window_start: float, agent_version: str
-) -> None:
-    audit_rows = _read_audit(config.audit_log, window_start)
-    agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
-    _join_audit(results, audit_rows, agent_label)
+def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) -> None:
+    """One row per trial so far. Rewritten as each trial finishes.
 
-    with (config.out_dir / "missions.csv").open("w", newline="") as fh:
+    Written beside the old file and swapped in, so a run killed at any moment
+    leaves every finished trial's row on disk.
+    """
+    path = config.out_dir / "missions.csv"
+    partial = path.with_suffix(".csv.partial")
+    with partial.open("w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(
             [
@@ -1714,6 +1719,16 @@ def _write_outputs(
                     json.dumps(r.evidence, default=str),
                 ]
             )
+    os.replace(partial, path)
+
+
+def _write_outputs(
+    config: SuiteConfig, results: list[TrialResult], ctx: dict, route, window_start: float, agent_version: str
+) -> None:
+    audit_rows = _read_audit(config.audit_log, window_start)
+    agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
+    _join_audit(results, audit_rows, agent_label)
+    _write_missions_csv(config, results, route)
 
     with (config.out_dir / "turns.csv").open("w", newline="") as fh:
         writer = csv.writer(fh)
