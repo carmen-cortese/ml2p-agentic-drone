@@ -30,7 +30,7 @@ async def test_a_run_says_how_it_was_set_up(suite, monkeypatch):  # noqa: F811
     assert record["harness_switches"]["LLM_ONE_CALL_PER_TURN"] is False
     assert record["tools_shown"] == ["takeoff"]
     assert record["energy_measured"] is False
-    assert record["drone_server"] == {"land_waits_for_ground": None, "disarm_delay_s": None}
+    assert set(record["drone_server"].values()) == {None}, "nothing the server did not say"
     assert len(record["code"]["commit"]) == 40
 
 
@@ -94,3 +94,10 @@ def test_a_command_that_is_missing_or_hangs_is_only_unknown(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", hang)
     assert run_record._output_of("git") is None
+
+
+async def test_the_servers_own_switch_is_read_off_the_audit_log(suite, tmp_path):  # noqa: F811
+    audit = tmp_path / "audit.jsonl"
+    audit.write_text(json.dumps({"ts": "2999-01-01T00:00:00+00:00", "guards": {"airborne_reason_first": True}}) + "\n")
+    cfg, _ = await suite([SCRIPT], audit_log=audit)
+    assert _record(cfg)["drone_server"]["airborne_reason_first"] is True

@@ -102,6 +102,8 @@ class RunRecord:
             "drone_server": {
                 #: LAND_WAIT_FOR_GROUND lives in the server. Read off its replies to ``land``.
                 "land_waits_for_ground": None,
+                #: SAFETY_AIRBORNE_REASON_FIRST. Read off the audit log, so only with ``--audit-log``.
+                "airborne_reason_first": None,
                 #: Seconds an armed aircraft may sit on the ground before it disarms itself.
                 "disarm_delay_s": None,
             },

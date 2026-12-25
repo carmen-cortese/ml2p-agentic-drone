@@ -1111,6 +1111,9 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     # orphaned cancel scope - the state the crash it exists for leaves behind.
     try:
         _write_outputs(config, results, ctx, route, window_start, agent_version)
+        guards = [row["guards"] for row in _read_audit(config.audit_log, window_start) if row.get("guards")]
+        if guards:
+            record.update("drone_server", airborne_reason_first=guards[-1].get("airborne_reason_first"))
     except Exception as e:  # noqa: BLE001
         log(f"[{_utc()}] CRITICAL: the run's output files could not be written: {type(e).__name__}: {e}")
         if crash is None:
