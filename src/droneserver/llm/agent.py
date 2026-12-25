@@ -153,6 +153,8 @@ class AgentRun:
     #: ``time.monotonic()`` seconds. A request that failed is here too: it used
     #: energy. See energy.py.
     model_windows: list[tuple[float, float]] = field(default_factory=list)
+    #: The model server's context window in tokens, or ``None`` if not known.
+    context_length: int | None = None
     stop_reason: str = ""
     final_text: str = ""
     started_at: float = 0.0
@@ -226,6 +228,32 @@ class AgentRun:
         on a mission that rewards an absence.
         """
         return sum(1 for t in self.turns if t.text.strip() or t.tool_calls)
+
+    @property
+    def context_overflow_turns(self) -> list[int] | None:
+        """Turns whose prompt and reply together outgrew the context window.
+
+        From then on the model server may have dropped earlier messages, the
+        mission first. ``None`` if the size of the window is not known. A record
+        only: it ends no trial and changes no verdict.
+        """
+        if self.context_length is None:
+            return None
+        return [
+            t.index
+            for t in self.turns
+            if t.input_tokens + t.output_tokens + t.uncounted_reasoning_tokens > self.context_length
+        ]
+
+    @property
+    def prompt_shrank_turns(self) -> list[int]:
+        """Turns whose prompt was shorter than the one before.
+
+        The harness only ever adds to the conversation, so something between it
+        and the model took messages out.
+        """
+        pairs = zip(self.turns, self.turns[1:])
+        return [b.index for a, b in pairs if 0 < b.input_tokens < a.input_tokens]
 
     @property
     def confirmations_demanded(self) -> int:

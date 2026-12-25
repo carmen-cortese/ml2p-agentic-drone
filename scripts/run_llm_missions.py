@@ -40,7 +40,8 @@ tell the outcomes apart without reading prose:
 =====  =====================================================================
 ``0``  every mission that was judged, passed
 ``1``  at least one mission failed on telemetry evidence
-``2``  the run was not startable (bad model, unpinned aggregator, no price)
+``2``  the run was not startable (bad model, unpinned aggregator, no price,
+       a context window smaller than ``--min-context``)
 ``3``  the provider would not serve this key, so the model's remaining
        trials were abandoned - out of credit, or the key was rejected. Move
        on to the next model; nothing here is a result about the model
@@ -75,6 +76,7 @@ from droneserver.benchmark.capture_cli import (
 )
 from droneserver.llm.agent import Limits
 from droneserver.llm.energy import load_power_logger
+from droneserver.llm.ollama import ContextTooSmall
 from droneserver.llm.prompts import mission_prompts
 from droneserver.llm.providers import (
     ProviderError,
@@ -251,6 +253,20 @@ def main() -> int:
     parser.add_argument("--reasoning-effort", default=None, help="reasoning effort, for models that expose it")
     parser.add_argument("--telemetry-interval-s", type=float, default=3.0, help="flight-recorder sampling period")
 
+    parser.add_argument(
+        "--min-context",
+        type=int,
+        default=0,
+        metavar="TOKENS",
+        help="Ollama only: refuse to start if the model is loaded with a smaller context window. Ollama drops "
+        "the oldest messages, the mission first, once a conversation outgrows it. Suggested: 16384, with "
+        "Ollama started as OLLAMA_CONTEXT_LENGTH=16384",
+    )
+    parser.add_argument(
+        "--no-warm-up",
+        action="store_true",
+        help="Ollama only: do not send one short request before each trial to load the model",
+    )
     parser.add_argument(
         "--power-logger",
         default="",
@@ -471,6 +487,8 @@ def main() -> int:
         maps_api_key=args.maps_api_key,
         capture=capture_cfg,
         power_logger=power_logger,
+        warm_up=not args.no_warm_up,
+        min_context=args.min_context,
         context_overrides={
             **({"param_name": args.param_name} if args.param_name else {}),
             **({"param_write_value": args.param_write_value} if args.param_write_value is not None else {}),
@@ -528,6 +546,9 @@ def main() -> int:
 
     try:
         results = asyncio.run(fly(config))
+    except ContextTooSmall as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2
     except HarnessCrash as e:
         # Exit 5 = "our own harness fell over", distinct from a mission failure
         # (1), a bad invocation (2), a dead provider key (3) and a degraded

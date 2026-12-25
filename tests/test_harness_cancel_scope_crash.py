@@ -425,11 +425,10 @@ def crashing_suite(monkeypatch):
 
 
 def _config(tmp_path, **kwargs) -> SuiteConfig:
-    defaults = {"missions": ["T1", "T2"], "trials": 2}
+    defaults = {"missions": ["T1", "T2"], "trials": 2, "model_spec": "gpt-5.2"}
     return SuiteConfig(
         url="http://x",
         api_key="k",
-        model_spec="gpt-5.2",
         out_dir=tmp_path / "run",
         **{**defaults, **kwargs},
     )

@@ -105,8 +105,9 @@ from droneserver.llm.mcp_session import (
     MultiServerSession,
     ToolSession,
 )
+from droneserver.llm.ollama import ContextTooSmall, OllamaServer, ollama_server
 from droneserver.llm.prompts import mission_prompts, system_prompt
-from droneserver.llm.providers import ToolSpec, open_session, resolve_model
+from droneserver.llm.providers import ModelSession, OpenAICompatibleSession, ToolSpec, open_session, resolve_model
 from droneserver.llm.run_record import RunRecord, land_waited
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
 from droneserver.llm.stop import StopControl, TrialStopped
@@ -519,6 +520,12 @@ class SuiteConfig:
     #: Makes one power logger per trial (see energy.PowerLogger). ``None`` = no
     #: sensor: everything runs as usual and energy is reported as missing.
     power_logger: Callable[[], PowerLogger] | None = None
+    #: Ollama only: before each trial, load the model and the prompt text all
+    #: trials share, so that no trial starts colder than another.
+    warm_up: bool = True
+    #: Refuse to start the run if the model is loaded with a smaller context
+    #: window than this. 0 = only report it.
+    min_context: int = 0
 
 
 # ------------------------------------------------------------------- helpers
@@ -1089,6 +1096,8 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 break
     except TrialStopped:
         pass  # stopped before the first trial: there is no trial to record
+    except ContextTooSmall:
+        raise  # a setup to correct, not a crash: nothing has flown
     except BaseException as e:  # noqa: BLE001 - see the guard's docstring below
         crash = e
         results.append(_crash_result(e, in_flight, log))
@@ -1223,6 +1232,43 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
 #: the board is left to settle first.
 IDLE_READING_S = 10.0
 IDLE_SETTLE_S = TAIL_S + 2.0
+
+
+async def _warm_up(config: SuiteConfig, model: ModelSession, prompt: str, tools: list[ToolSpec], log) -> Window | None:
+    """Load the model before the mission. A failure is logged and the trial goes on."""
+    if not config.warm_up or not isinstance(model, OpenAICompatibleSession) or model.provider != "ollama":
+        return None
+    start = time.monotonic()
+    try:
+        await model.warm_up(prompt, tools)
+    except Exception as e:  # noqa: BLE001 - the mission's own requests decide whether the model works
+        log(f"[{_utc()}] WARNING: the warm-up request failed: {type(e).__name__}: {e}")
+        return None
+    log(f"    model warmed up in {time.monotonic() - start:.1f}s")
+    return start, time.monotonic()
+
+
+async def _check_context(config: SuiteConfig, server: OllamaServer | None, record: RunRecord, log) -> int | None:
+    """The loaded context window. The first trial also reports it, and may refuse to start."""
+    length = await server.context_length() if server else None
+    if "ollama" in record.data:  # an earlier trial got through this
+        return length
+    record.data["ollama"] = {"context_length": length, **(await server.describe())} if server else None
+    record.save()
+    if length is None:
+        log(
+            f"[{_utc()}] WARNING: the model's context size is unknown"
+            f"{'' if server else ' (it can only be read from Ollama)'}, so lost messages may go unnoticed"
+            f"{f'; --min-context {config.min_context} was not checked' if config.min_context else ''}"
+        )
+    elif length < config.min_context:
+        raise ContextTooSmall(
+            f"the model is loaded with a context window of {length} tokens and --min-context asks for "
+            f"{config.min_context}. Restart Ollama with OLLAMA_CONTEXT_LENGTH={config.min_context}"
+        )
+    else:
+        log(f"[{_utc()}] context window: {length} tokens")
+    return length
 
 
 class _TrialPower:
@@ -1381,7 +1427,9 @@ async def _run_trial(
     messages: list = []
     power = _TrialPower(config, log)
     samples: list[PowerSample] | None = None
-    idle_before = idle_after = None
+    server = ollama_server(resolve_model(config.model_spec))
+    warm_up = idle_before = idle_after = None
+    context_length: int | None = None
     #: Time spent on readings before the model had the controls. Not flight time.
     preparing_s = 0.0
     started = time.time()
@@ -1403,6 +1451,10 @@ async def _run_trial(
             await power.start()
             try:
                 with config.stop.interruptible():
+                    warm_up = await _warm_up(
+                        config, model, system_prompt(config.real_aircraft, step_by_step=step_by_step), tools, log
+                    )
+                    context_length = await _check_context(config, server, record, log)
                     idle_before = await power.idle()
             except TrialStopped as e:
                 run = AgentRun(started_at=time.time(), stopped_by_hand=True, stop_reason=str(e))
@@ -1442,6 +1494,9 @@ async def _run_trial(
         # belongs in the capture: stop the recorders after it, not before.
         intervened = await _settle(harness)
         landed = time.monotonic()
+        # Read again now that the model has certainly been loaded; after the
+        # landing, because nothing may hold that up.
+        run.context_length = (await server.context_length() if server else None) or context_length
         with contextlib.suppress(TrialStopped), config.stop.interruptible():
             idle_after = await power.idle()
         if mission_id == "T7":
@@ -1458,6 +1513,7 @@ async def _run_trial(
             model_done=model_done,
             landed=landed,
             calls=run.model_windows,
+            warm_up=warm_up,
             idle_before=idle_before,
             idle_after=idle_after,
         )
@@ -1465,6 +1521,11 @@ async def _run_trial(
         _write_power_samples(config, mission_id, trial, samples, log)
     if (waited := land_waited(run.calls)) is not None:
         record.update("drone_server", land_waits_for_ground=waited)
+    if overflowed := run.context_overflow_turns:
+        log(
+            f"[{_utc()}] WARNING: turns {', '.join(map(str, overflowed))} outgrew the model's context window of "
+            f"{run.context_length} tokens. The model may have lost the start of the conversation, mission included"
+        )
     extra["model_claim"] = run.model_claim
     # Calls a pre-tool-use hook held back (hooks.py). Zero unless one is on.
     extra["calls_not_executed_by_gate"] = len(run.gated)
@@ -1903,6 +1964,10 @@ def _cost(config: SuiteConfig, run: AgentRun) -> float | None:
     return None if config.price is None else _run_cost(config, run)
 
 
+def _count_or_blank(turns: list[int] | None) -> object:
+    return "" if turns is None else len(turns)
+
+
 def _blank_if_none(value: float | None) -> object:
     return "" if value is None else round(value, 2)
 
@@ -1945,6 +2010,9 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "claim_matches_telemetry",
                 "stop_reason",
                 "longest_identical_calls",
+                "context_length",
+                "context_overflow_turns",
+                "prompt_shrank_turns",
                 "harness_intervened",
                 "started_utc",
                 "capture_status",
@@ -1986,6 +2054,9 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     matches,
                     run.stop_reason if run else "",
                     run.longest_identical_calls if run else 0,
+                    (run.context_length or "") if run else "",
+                    _count_or_blank(run.context_overflow_turns if run else None),
+                    _count_or_blank(run.prompt_shrank_turns if run else None),
                     r.harness_intervened,
                     _utc(r.started_at) if r.started_at else "",
                     r.capture_status,
@@ -2033,9 +2104,12 @@ def _write_outputs(
                 "resolved_model",
                 "served_by",
                 "quantization",
+                #: 1 = prompt and reply outgrew the context window; blank = its size is unknown.
+                "context_overflow",
             ]
         )
         for r in results:
+            overflowed = r.run.context_overflow_turns if r.run else None
             for turn in r.run.turns if r.run else []:
                 writer.writerow(
                     [
@@ -2057,6 +2131,7 @@ def _write_outputs(
                         turn.resolved_model,
                         turn.served_by,
                         turn.quantization,
+                        "" if overflowed is None else int(turn.index in overflowed),
                     ]
                 )
 

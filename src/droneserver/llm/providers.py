@@ -674,6 +674,17 @@ class OpenAICompatibleSession(ModelSession):
             {"role": "user", "content": user_prompt},
         ]
 
+    async def warm_up(self, system_prompt: str, tools: list[ToolSpec]) -> None:
+        """Load the model and the part of the prompt every trial shares. Raises on failure.
+
+        One token is asked for and thrown away. The conversation is not touched.
+        """
+        body = self._body(tools)
+        body["messages"] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Ready?"}]
+        body["max_tokens"] = 1
+        response = await asyncio.wait_for(self._http.post("/chat/completions", json=body), timeout=self._deadline_s)
+        response.raise_for_status()
+
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         content = result if isinstance(result, str) else json.dumps(result, default=str)
         self._messages.append({"role": "tool", "tool_call_id": call.call_id, "content": content})
