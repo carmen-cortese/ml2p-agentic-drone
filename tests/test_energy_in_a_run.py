@@ -50,7 +50,7 @@ async def test_a_run_with_a_logger_writes_the_energy_and_the_samples(suite, monk
     run_agent = runner.run_agent
 
     async def unhurried(**kwargs):
-        await asyncio.sleep(0.2)  # a scripted mission is over in a millisecond, too short to have a joule to show
+        await asyncio.sleep(0.05)  # a scripted mission is over in a millisecond, too short to have a joule to show
         return await run_agent(**kwargs)
 
     monkeypatch.setattr(runner, "run_agent", unhurried)
@@ -63,8 +63,8 @@ async def test_a_run_with_a_logger_writes_the_energy_and_the_samples(suite, monk
     assert trial["idle_drifted"] == "0"
     assert [r["turn"] for r in _rows(cfg, "energy_calls.csv")] == ["1", "2"]
     (mission,) = _rows(cfg, "missions.csv")
-    assert float(mission["mission_module_energy_j"]) >= 1
-    assert float(mission["mission_module_energy_j"]) == pytest.approx(float(trial["mission_module_j"]), abs=0.05)
+    assert float(mission["mission_module_energy_j"]) >= 0.2
+    assert float(mission["mission_module_energy_j"]) == pytest.approx(float(trial["mission_module_j"]), abs=0.006)
     assert (cfg.out_dir / "energy" / "T1_t1" / "power_samples.csv").exists()
     assert "J per pass" in (cfg.out_dir / "summary.md").read_text()
 
