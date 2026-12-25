@@ -47,11 +47,17 @@ Some terms, defined once:
 6. The verdict is computed from the recorded track and the server's audit log.
 
 Set `LLM_DRONE_STATE=1` when launching the suite to include a `drone_state`
-snapshot alongside each MCP reply in the model's history. It contains `armed`,
-`in_air`, and `sampled_at_unix_s` from the last full telemetry poll. The poll
-runs independently of the command, and its timestamp marks when it began.
-Missing values and snapshots older than three seconds are returned as `null`.
-The switch is off by default and is disclosed in the trial log when enabled.
+reading alongside each MCP reply in the model's history. It contains `armed`,
+`in_air`, and `sampled_at_unix_s`, the time the read began. The flight recorder
+takes the reading on its own connection after the command returns, so a reading
+right after `land` will usually still say in the air. The model's reply waits
+at most five seconds for it. Values that are slow, fail, or would push the
+recorder close to the server's rate limit are `null`; if that happens often,
+raise `--telemetry-interval-s`. The readings are not model tool calls and are
+not part of the recorded track. The switch needs a separate
+`--recorder-api-key`, and is ignored without one so that the reads never use
+the model's rate limit. It is off by default and the trial log says when it is
+on.
 
 ## The rule that makes this evidence: verdicts come from telemetry
 
