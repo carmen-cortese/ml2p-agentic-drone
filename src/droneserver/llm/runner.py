@@ -1591,6 +1591,7 @@ async def _run_trial(
             verdict.evidence | {"stopped_by_harness": run.stop_reason},
         )
     if intervened:
+        left = {True: "airborne", False: "armed on the ground"}.get(track.in_air_at_end, "armed")  # type: ignore[arg-type]
         if mission_id in LANDING_IS_PART_OF_THE_TASK and verdict.passed:
             verdict = Verdict(
                 False,
@@ -1600,7 +1601,7 @@ async def _run_trial(
         else:
             verdict = Verdict(
                 verdict.passed,
-                f"{verdict.reason} (note: the model left the aircraft airborne; {intervened})",
+                f"{verdict.reason} (note: the model left the aircraft {left}; {intervened})",
                 verdict.evidence | {"harness_intervened": intervened},
                 not_evaluated=verdict.not_evaluated,
             )
@@ -2008,6 +2009,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "cost_usd",
                 "model_claim",
                 "claim_matches_telemetry",
+                "closing_line_valid",
                 "stop_reason",
                 "longest_identical_calls",
                 "context_length",
@@ -2052,6 +2054,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     f"{cost:.4f}" if cost is not None else "",
                     claim,
                     matches,
+                    "" if run is None or run.closing_line_valid is None else str(run.closing_line_valid),
                     run.stop_reason if run else "",
                     run.longest_identical_calls if run else 0,
                     (run.context_length or "") if run else "",

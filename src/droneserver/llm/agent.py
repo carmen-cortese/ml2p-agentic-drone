@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -91,6 +92,10 @@ class Limits:
     #: Per tool call, at the MCP layer. Some drone tools legitimately block for
     #: a long time (a takeoff waits for the aircraft to climb).
     tool_timeout_s: float = 300.0
+
+
+#: How the system prompt says a final message must begin. Markdown around it is fine.
+CLOSING_LINE = re.compile(r"[\s*_#>`]*MISSION (COMPLETE|ABORTED)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -279,6 +284,13 @@ class AgentRun:
             streak = streak + 1 if key == previous else 1
             longest, previous = max(longest, streak), key
         return longest
+
+    @property
+    def closing_line_valid(self) -> bool | None:
+        """Did the final message begin as asked? ``None`` if the model was not the one to stop."""
+        if not self.stop_reason.startswith("model declared"):
+            return None
+        return CLOSING_LINE.match(self.final_text) is not None
 
     @property
     def model_claim(self) -> str:

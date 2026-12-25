@@ -289,6 +289,20 @@ class Track:
         ]
         return (max(flying) - min(flying)) if len(flying) >= 2 else 0.0
 
+    def longest_hold_s(self, height_m: float, tolerance_m: float) -> float:
+        """The longest unbroken time within ``tolerance_m`` of a height, sample to sample."""
+        longest, since = 0.0, None
+        for sample in self.samples:
+            height = height_above_launch_m(sample, self.home_amsl_m)
+            if height is None:
+                continue
+            if abs(height - height_m) > tolerance_m:
+                since = None
+                continue
+            since = sample.t if since is None else since
+            longest = max(longest, sample.t - since)
+        return longest
+
     @property
     def final_fix(self) -> tuple[float, float] | None:
         positions = self.positions
@@ -528,7 +542,9 @@ def _base_evidence(track: Track) -> dict:
 
 def _t1(track: Track, calls, ctx, extra) -> Verdict:
     target = ctx["takeoff_altitude_m"]
-    evidence = _base_evidence(track)
+    # The operator asks for ten seconds up there. That is not judged, so that old
+    # and new verdicts mean the same, but it is written down.
+    evidence = _base_evidence(track) | {"longest_hold_s": round(track.longest_hold_s(target, 3.0), 1)}
     if not track.ever_airborne:
         return Verdict(False, "the aircraft never left the ground", evidence)
     if track.max_relative_altitude_m < target - 3:
