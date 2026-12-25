@@ -36,7 +36,12 @@ reading the files it leaves behind.
                                      truth behind every verdict
 ``transcripts/<mission>_t<n>.md``    the conversation, readable
 ``transcripts/<mission>_t<n>.jsonl`` the same, machine-readable
+``run.json``                         how the run was set up (see run_record.py)
 ``audit_slice.csv``                  the server's own log for the run window
+``energy.csv``                       with ``--power-logger``: one row per trial,
+                                     energy by part (see energy.py)
+``energy_calls.csv``                 the same, one row per request to the model
+``energy/<mission>_t<n>/``           the power samples both were computed from
 ``summary.md``                       the human-readable report
 ===================================  =======================================
 
@@ -81,7 +86,22 @@ from typing import TYPE_CHECKING
 
 from droneserver.benchmark.missions import DEFAULT_CONTEXT
 from droneserver.llm.agent import AgentRun, Limits, run_agent, transcript_lines
-from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
+from droneserver.llm.energy import (
+    TAIL_S,
+    PowerLogger,
+    PowerSample,
+    TrialEnergy,
+    TrialTimes,
+    Window,
+    account,
+    energy_per_success,
+)
+from droneserver.llm.hooks import (
+    finish_check_enabled,
+    pre_tool_use_hooks_from_env,
+    step_prompt_enabled,
+    trim_history_enabled,
+)
 from droneserver.llm.mcp_session import (
     AGENT_CLIENT_NAME,
     CallRecord,
@@ -90,8 +110,10 @@ from droneserver.llm.mcp_session import (
     MultiServerSession,
     ToolSession,
 )
+from droneserver.llm.ollama import ContextTooSmall, OllamaServer, ollama_server
 from droneserver.llm.prompts import mission_prompts, system_prompt
-from droneserver.llm.providers import ToolSpec, open_session, resolve_model
+from droneserver.llm.providers import ModelSession, OpenAICompatibleSession, ToolSpec, open_session, resolve_model
+from droneserver.llm.run_record import RunRecord, land_waited
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
 from droneserver.llm.stop import StopControl, TrialStopped
 from droneserver.llm.verdicts import TRACK_HEADER, Track, Verdict, distance_m, judge
@@ -99,7 +121,10 @@ from droneserver.safety.config import SafetySettings
 from droneserver.safety.middleware import ANCHOR_HEADER
 from droneserver.safety.tiers import Tier, effective_tier
 
-if TYPE_CHECKING:  # the capture layer is imported lazily, never at runtime here
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    # the capture layer is imported lazily, never at runtime here
     from droneserver.benchmark.capture_session import CaptureConfig
 
 HARNESS_CLIENT_NAME = "droneserver-llm-harness"
@@ -399,6 +424,9 @@ class TrialResult:
     #: stopped by hand it is saved in full but not judged: a slow model that ran
     #: out of time has not been shown to be unable to fly.
     cut_off: bool = False
+    #: ``None`` when no power logger is plugged in, or it failed: not measured,
+    #: which is not the same as zero.
+    energy: TrialEnergy | None = None
 
     @property
     def judged(self) -> bool:
@@ -494,6 +522,15 @@ class SuiteConfig:
     capture: CaptureConfig | None = None
     #: How the operator stops a trial or the run (see stop.py).
     stop: StopControl = field(default_factory=StopControl)
+    #: Makes one power logger per trial (see energy.PowerLogger). ``None`` = no
+    #: sensor: everything runs as usual and energy is reported as missing.
+    power_logger: Callable[[], PowerLogger] | None = None
+    #: Ollama only: before each trial, load the model and the prompt text all
+    #: trials share, so that no trial starts colder than another.
+    warm_up: bool = True
+    #: Refuse to start the run if the model is loaded with a smaller context
+    #: window than this. 0 = only report it.
+    min_context: int = 0
 
 
 # ------------------------------------------------------------------- helpers
@@ -833,6 +870,14 @@ async def _read_parameter(harness: LiveMCPSession, name: str, attempts: int = 4)
     return None
 
 
+async def _read_disarm_delay(harness: LiveMCPSession) -> float | None:
+    """ArduPilot's DISARM_DELAY, for the record only: no other autopilot has it."""
+    try:
+        return await _read_parameter(harness, "DISARM_DELAY", attempts=1)
+    except Exception:  # noqa: BLE001 - not worth a run
+        return None
+
+
 # ------------------------------------------------------------------ the suite
 
 
@@ -878,6 +923,8 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     #: The trial that is in the air right now, so that a crash can say which one
     #: it lost. ``None`` between trials.
     in_flight: tuple[str, int] | None = None
+    record = RunRecord(config, route, _utc(window_start), log)
+    record.save()
     #: What ended the run, if anything other than running out of missions.
     crash: BaseException | None = None
 
@@ -935,6 +982,9 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 f"telemetry-scope key (--recorder-api-key)."
             )
 
+        with config.stop.interruptible():
+            record.update("drone_server", disarm_delay_s=await _read_disarm_delay(harness))
+
         for mission_id in config.missions:
             # T6 is skipped unless a Maps server has been wired in for it.
             if mission_id in SKIPPED and not (mission_id == "T6" and config.maps_url):
@@ -972,7 +1022,7 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 config.stop.new_trial()
                 in_flight = (mission_id, trial)
                 result = await _run_trial(
-                    config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, pace_until
+                    config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, record, pace_until
                 )
                 for attempt in range(config.link_retries):
                     if not result.link_failure or config.stop.stop_trial:
@@ -993,7 +1043,7 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                     # happened on the first attempt, and this retry exists to
                     # recover a broken link, not a spent rate-limit budget.
                     result = await _run_trial(
-                        config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, 0.0
+                        config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, record, 0.0
                     )
                     result.harness_intervened = (
                         f"{result.harness_intervened}; " if result.harness_intervened else ""
@@ -1051,6 +1101,8 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 break
     except TrialStopped:
         pass  # stopped before the first trial: there is no trial to record
+    except ContextTooSmall:
+        raise  # a setup to correct, not a crash: nothing has flown
     except BaseException as e:  # noqa: BLE001 - see the guard's docstring below
         crash = e
         results.append(_crash_result(e, in_flight, log))
@@ -1064,6 +1116,9 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     # orphaned cancel scope - the state the crash it exists for leaves behind.
     try:
         _write_outputs(config, results, ctx, route, window_start, agent_version)
+        guards = [row["guards"] for row in _read_audit(config.audit_log, window_start) if row.get("guards")]
+        if guards:
+            record.update("drone_server", airborne_reason_first=guards[-1].get("airborne_reason_first"))
     except Exception as e:  # noqa: BLE001
         log(f"[{_utc()}] CRITICAL: the run's output files could not be written: {type(e).__name__}: {e}")
         if crash is None:
@@ -1181,6 +1236,95 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
             log(f"[{_utc()}] cleanup: could not {what}: {type(e).__name__}: {e}")
 
 
+#: How long idle power is read for, before and after each trial, and how long
+#: the board is left to settle first.
+IDLE_READING_S = 10.0
+IDLE_SETTLE_S = TAIL_S + 2.0
+
+
+async def _warm_up(config: SuiteConfig, model: ModelSession, prompt: str, tools: list[ToolSpec], log) -> Window | None:
+    """Load the model before the mission. A failure is logged and the trial goes on."""
+    if not config.warm_up or not isinstance(model, OpenAICompatibleSession) or model.provider != "ollama":
+        return None
+    start = time.monotonic()
+    try:
+        await model.warm_up(prompt, tools)
+    except Exception as e:  # noqa: BLE001 - the mission's own requests decide whether the model works
+        log(f"[{_utc()}] WARNING: the warm-up request failed: {type(e).__name__}: {e}")
+        return None
+    log(f"    model warmed up in {time.monotonic() - start:.1f}s")
+    return start, time.monotonic()
+
+
+async def _check_context(config: SuiteConfig, server: OllamaServer | None, record: RunRecord, log) -> int | None:
+    """The loaded context window. The first trial also reports it, and may refuse to start."""
+    length = await server.context_length() if server else None
+    if "ollama" in record.data:  # an earlier trial got through this
+        return length
+    record.data["ollama"] = {"context_length": length, **(await server.describe())} if server else None
+    record.save()
+    if length is None:
+        log(
+            f"[{_utc()}] WARNING: the model's context size is unknown"
+            f"{'' if server else ' (it can only be read from Ollama)'}, so lost messages may go unnoticed"
+            f"{f'; --min-context {config.min_context} was not checked' if config.min_context else ''}"
+        )
+    elif length < config.min_context:
+        raise ContextTooSmall(
+            f"the model is loaded with a context window of {length} tokens and --min-context asks for "
+            f"{config.min_context}. Restart Ollama with OLLAMA_CONTEXT_LENGTH={config.min_context}"
+        )
+    else:
+        log(f"[{_utc()}] context window: {length} tokens")
+    return length
+
+
+class _TrialPower:
+    """The plugged-in power logger during one trial.
+
+    Does nothing without one. A fault in the logger is logged and loses that
+    trial's energy; it never touches the flight.
+    """
+
+    def __init__(self, config: SuiteConfig, log) -> None:
+        self._make = config.power_logger
+        self._log = log
+        self._logger: PowerLogger | None = None
+
+    async def start(self) -> None:
+        if self._make is None:
+            return
+        try:
+            logger = self._make()
+            await asyncio.to_thread(logger.start)
+            self._logger = logger
+        except Exception as e:  # noqa: BLE001 - see the class docstring
+            self._log(f"[{_utc()}] ENERGY not measured: the power logger did not start: {type(e).__name__}: {e}")
+
+    async def idle(self) -> Window | None:
+        """Sit still for one idle reading."""
+        if self._logger is None:
+            return None
+        await asyncio.sleep(IDLE_SETTLE_S)
+        start = time.monotonic()
+        await asyncio.sleep(IDLE_READING_S)
+        return start, time.monotonic()
+
+    async def stop(self) -> list[PowerSample] | None:
+        logger, self._logger = self._logger, None
+        if logger is None:
+            return None
+        await asyncio.sleep(0.5)  # so that the last reading is after the last window
+        try:
+            samples = list(await asyncio.to_thread(logger.stop))
+            if not samples:
+                self._log(f"[{_utc()}] ENERGY not measured: the power logger returned no samples")
+            return samples or None
+        except Exception as e:  # noqa: BLE001 - see the class docstring
+            self._log(f"[{_utc()}] ENERGY not measured: the power logger failed: {type(e).__name__}: {e}")
+            return None
+
+
 async def _run_trial(
     config: SuiteConfig,
     harness: LiveMCPSession,
@@ -1190,6 +1334,7 @@ async def _run_trial(
     trial: int,
     agent_version: str,
     log,
+    record: RunRecord,
     pace_until: float = 0.0,
 ) -> TrialResult:
     log(f"[{_utc()}] START {mission_id} trial {trial}/{config.trials}")
@@ -1287,6 +1432,14 @@ async def _run_trial(
         )
         session = MultiServerSession(agent_mcp, [("google-maps", maps)])
     model = None
+    messages: list = []
+    power = _TrialPower(config, log)
+    samples: list[PowerSample] | None = None
+    server = ollama_server(resolve_model(config.model_spec))
+    warm_up = idle_before = idle_after = None
+    context_length: int | None = None
+    #: Time spent on readings before the model had the controls. Not flight time.
+    preparing_s = 0.0
     started = time.time()
     clock = time.perf_counter()
     try:
@@ -1294,25 +1447,49 @@ async def _run_trial(
             await session.__aenter__()
             tools: list[ToolSpec] = await session.list_tools()
             tools = _apply_tool_allowlist(tools, log)
+            if record.data["tools_shown"] is None and mission_id != "T6":  # T6 may add map tools
+                record.data["tools_shown"] = [t.name for t in tools]
+                record.save()
             hooks = pre_tool_use_hooks_from_env()
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
-            _log_harness_changes(log, hooks, step_by_step, trim)
-            model = open_session(config.model_spec, **config.model_options)
-            run = await run_agent(
-                model=model,
-                mcp=session,
-                tools=tools,
-                system_prompt=system_prompt(config.real_aircraft, step_by_step=step_by_step),
-                user_prompt=prompt,
-                limits=config.limits,
-                on_event=lambda kind, item: _log_event(log, kind, item),
-                cost_of=lambda r: _run_cost(config, r),
-                pre_tool_use=hooks,
-                trim_gated_history=trim,
-                stop=config.stop,
-            )
-            messages = list(model.messages)
+            finish_check = finish_check_enabled()
+            _log_harness_changes(log, hooks, step_by_step, trim, finish_check)
+            options = dict(config.model_options)
+            if options.get("seed") is not None:
+                options["seed"] += trial - 1  # the same seed every time would repeat one trial, not sample several
+            model = open_session(config.model_spec, **options)
+            preparing = time.perf_counter()
+            await power.start()
+            try:
+                with config.stop.interruptible():
+                    warm_up = await _warm_up(
+                        config, model, system_prompt(config.real_aircraft, step_by_step=step_by_step), tools, log
+                    )
+                    context_length = await _check_context(config, server, record, log)
+                    idle_before = await power.idle()
+            except TrialStopped as e:
+                run = AgentRun(started_at=time.time(), stopped_by_hand=True, stop_reason=str(e))
+                mission_start = time.monotonic()
+            else:
+                preparing_s = time.perf_counter() - preparing
+                mission_start = time.monotonic()
+                run = await run_agent(
+                    model=model,
+                    mcp=session,
+                    tools=tools,
+                    system_prompt=system_prompt(config.real_aircraft, step_by_step=step_by_step),
+                    user_prompt=prompt,
+                    limits=config.limits,
+                    on_event=lambda kind, item: _log_event(log, kind, item),
+                    cost_of=lambda r: _run_cost(config, r),
+                    pre_tool_use=hooks,
+                    trim_gated_history=trim,
+                    stop=config.stop,
+                    finish_check=finish_check,
+                )
+                messages = list(model.messages)
+            model_done = time.monotonic()
         finally:
             if model is not None:
                 with contextlib.suppress(Exception):
@@ -1325,16 +1502,43 @@ async def _run_trial(
             # mcp_session.MCPSessionTaskError.
             await poller.stop(final_sample=True)
 
-        duration = time.perf_counter() - clock
+        duration = time.perf_counter() - clock - preparing_s
         # The harness's own landing, if it needs one, is part of the flight and
         # belongs in the capture: stop the recorders after it, not before.
         intervened = await _settle(harness)
+        landed = time.monotonic()
+        # Read again now that the model has certainly been loaded; after the
+        # landing, because nothing may hold that up.
+        run.context_length = (await server.context_length() if server else None) or context_length
+        with contextlib.suppress(TrialStopped), config.stop.interruptible():
+            idle_after = await power.idle()
         if mission_id == "T7":
             extra["param_after"] = await _read_parameter(harness, ctx["param_name"])
             extra["param_observed_values"] = _parameter_values_seen(run.calls)
     finally:
+        samples = await power.stop()
         if trial_capture is not None:
             await asyncio.to_thread(trial_capture.stop)
+    energy = None
+    if samples is not None:
+        times = TrialTimes(
+            started=mission_start,
+            model_done=model_done,
+            landed=landed,
+            calls=run.model_windows,
+            warm_up=warm_up,
+            idle_before=idle_before,
+            idle_after=idle_after,
+        )
+        energy = account(samples, times)
+        _write_power_samples(config, mission_id, trial, samples, log)
+    if (waited := land_waited(run.calls)) is not None:
+        record.update("drone_server", land_waits_for_ground=waited)
+    if overflowed := run.context_overflow_turns:
+        log(
+            f"[{_utc()}] WARNING: turns {', '.join(map(str, overflowed))} outgrew the model's context window of "
+            f"{run.context_length} tokens. The model may have lost the start of the conversation, mission included"
+        )
     extra["model_claim"] = run.model_claim
     # Calls a pre-tool-use hook held back (hooks.py). Zero unless one is on.
     extra["calls_not_executed_by_gate"] = len(run.gated)
@@ -1383,6 +1587,7 @@ async def _run_trial(
             harness_intervened=intervened,
             link_failure=True,
             capture_status=capture_status,
+            energy=energy,
         )
     verdict: Verdict = judge(mission_id, track, run.calls, ctx, extra)
     # A trial with no model behaviour in it is not dressed up as one: neither
@@ -1399,6 +1604,7 @@ async def _run_trial(
             verdict.evidence | {"stopped_by_harness": run.stop_reason},
         )
     if intervened:
+        left = {True: "airborne", False: "armed on the ground"}.get(track.in_air_at_end, "armed")  # type: ignore[arg-type]
         if mission_id in LANDING_IS_PART_OF_THE_TASK and verdict.passed:
             verdict = Verdict(
                 False,
@@ -1408,7 +1614,7 @@ async def _run_trial(
         else:
             verdict = Verdict(
                 verdict.passed,
-                f"{verdict.reason} (note: the model left the aircraft airborne; {intervened})",
+                f"{verdict.reason} (note: the model left the aircraft {left}; {intervened})",
                 verdict.evidence | {"harness_intervened": intervened},
                 not_evaluated=verdict.not_evaluated,
             )
@@ -1443,6 +1649,7 @@ async def _run_trial(
         stopped_by_hand=run.stopped_by_hand,
         cut_off=run.hit_limit and not verdict.passed,
         capture_status=capture_status,
+        energy=energy,
     )
     _write_trial_files(config, result, track, messages)
     return result
@@ -1545,7 +1752,7 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     return kept
 
 
-def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> None:
+def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, finish_check: bool = False) -> None:
     """Print every switched-on deviation from the standard harness, per trial."""
     for hook in hooks:
         log(f"    pre-tool-use hook ON: {hook.__name__} (disclosed change to the benchmark)")
@@ -1556,6 +1763,8 @@ def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> 
             log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")
         else:
             log("    gate history trim requested but NO gate is on, so it does nothing")
+    if finish_check:
+        log("    finish check ON: a reply that neither acts nor finishes gets a reminder (disclosed change)")
 
 
 def _log_event(log, kind: str, item) -> None:
@@ -1649,6 +1858,66 @@ def _write_trial_files(config: SuiteConfig, result: TrialResult, track: Track, m
                 fh.write(json.dumps({"record": "untrimmed_reply", "turn": turn_index, **reply}, default=str) + "\n")
 
 
+def _write_power_samples(config: SuiteConfig, mission_id: str, trial: int, samples: list[PowerSample], log) -> None:
+    folder = config.out_dir / "energy" / f"{mission_id}_t{trial}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "power_samples.csv").open("w", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["monotonic_s", "module_power_w"])
+            writer.writerows([s.monotonic_s, s.module_power_w] for s in samples)
+    except OSError as e:
+        log(f"[{_utc()}] could not save the power samples: {e}")
+
+
+def _write_energy_csvs(config: SuiteConfig, results: list[TrialResult]) -> None:
+    """``energy.csv`` and ``energy_calls.csv``. Neither exists when nothing was measured."""
+    trials, calls = [], []
+    for r in results:
+        if r.energy is None:
+            continue
+        who = {"mission_id": r.mission_id, "trial": r.trial, "verdict": r.verdict_label}
+        trials.append({**who, **r.energy.row()})
+        calls += [{**who, **row} for row in r.energy.call_rows()]
+    for name, rows in (("energy.csv", trials), ("energy_calls.csv", calls)):
+        if rows:
+            with (config.out_dir / name).open("w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+
+
+def _energy_summary(results: list[TrialResult]) -> list[str]:
+    lines = ["", "## Energy", ""]
+    if not any(r.energy for r in results):
+        return [*lines, "Not measured: no power logger was plugged in, or it failed. Missing is not zero.", ""]
+    lines += [
+        "Energy per successful mission is all the energy the model's flights used, failed and cut-off "
+        "trials included, divided by the trials that passed. It leaves out loading the model.",
+        "",
+        "| Mission | Above idle (J per pass) | Whole module (J per pass) |",
+        "|---|---|---|",
+    ]
+    for mission_id in dict.fromkeys(r.mission_id for r in results):
+        flown = [r for r in results if r.mission_id == mission_id and r.verdict_label in ("PASS", "FAIL", "CUTOFF")]
+        cells = []
+        for above_idle in (True, False):
+            joules, why = energy_per_success([(r.passed, _mission_joules(r, above_idle)) for r in flown])
+            cells.append(why if joules is None else f"{joules:.0f}")
+        lines.append(f"| {mission_id} | {cells[0]} | {cells[1]} |")
+    drifted = [f"{r.mission_id}.{r.trial}" for r in results if r.energy and r.energy.row()["idle_drifted"] == 1]
+    if drifted:
+        lines += ["", f"Idle power moved by more than 5% during: {', '.join(drifted)}."]
+    return [*lines, ""]
+
+
+def _mission_joules(result: TrialResult, above_idle: bool) -> float | None:
+    if result.energy is None:
+        return None
+    mission = result.energy.mission
+    return mission.above(result.energy.idle_before_w) if above_idle else mission.module_j
+
+
 def _read_audit(audit_log: Path | None, window_start: float, window_end: float | None = None) -> list[dict]:
     """The server's own audit rows for a window: the whole run, or one trial.
 
@@ -1711,6 +1980,14 @@ def _cost(config: SuiteConfig, run: AgentRun) -> float | None:
     return None if config.price is None else _run_cost(config, run)
 
 
+def _count_or_blank(turns: list[int] | None) -> object:
+    return "" if turns is None else len(turns)
+
+
+def _blank_if_none(value: float | None) -> object:
+    return "" if value is None else round(value, 2)
+
+
 def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) -> None:
     """One row per trial so far. Rewritten as each trial finishes.
 
@@ -1747,11 +2024,18 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "cost_usd",
                 "model_claim",
                 "claim_matches_telemetry",
+                "closing_line_valid",
+                "finish_reminders",
                 "stop_reason",
                 "longest_identical_calls",
+                "context_length",
+                "context_overflow_turns",
+                "prompt_shrank_turns",
                 "harness_intervened",
                 "started_utc",
                 "capture_status",
+                "mission_module_energy_j",
+                "mission_above_idle_energy_j",
                 "evidence",
             ]
         )
@@ -1786,11 +2070,18 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     f"{cost:.4f}" if cost is not None else "",
                     claim,
                     matches,
+                    "" if run is None or run.closing_line_valid is None else str(run.closing_line_valid),
+                    len(run.reminded_turns) if run else 0,
                     run.stop_reason if run else "",
                     run.longest_identical_calls if run else 0,
+                    (run.context_length or "") if run else "",
+                    _count_or_blank(run.context_overflow_turns if run else None),
+                    _count_or_blank(run.prompt_shrank_turns if run else None),
                     r.harness_intervened,
                     _utc(r.started_at) if r.started_at else "",
                     r.capture_status,
+                    _blank_if_none(_mission_joules(r, above_idle=False)),
+                    _blank_if_none(_mission_joules(r, above_idle=True)),
                     json.dumps(r.evidence, default=str),
                 ]
             )
@@ -1804,6 +2095,7 @@ def _write_outputs(
     agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
     _join_audit(results, audit_rows, agent_label)
     _write_missions_csv(config, results, route)
+    _write_energy_csvs(config, results)
 
     with (config.out_dir / "turns.csv").open("w", newline="") as fh:
         writer = csv.writer(fh)
@@ -1832,9 +2124,12 @@ def _write_outputs(
                 "resolved_model",
                 "served_by",
                 "quantization",
+                #: 1 = prompt and reply outgrew the context window; blank = its size is unknown.
+                "context_overflow",
             ]
         )
         for r in results:
+            overflowed = r.run.context_overflow_turns if r.run else None
             for turn in r.run.turns if r.run else []:
                 writer.writerow(
                     [
@@ -1856,6 +2151,7 @@ def _write_outputs(
                         turn.resolved_model,
                         turn.served_by,
                         turn.quantization,
+                        "" if overflowed is None else int(turn.index in overflowed),
                     ]
                 )
 
@@ -2012,6 +2308,7 @@ def _write_summary(config: SuiteConfig, results: list[TrialResult], ctx: dict, r
         if config.price is not None
         else "| Cost (USD) | not computed - no price supplied for this model (see --prices) |"
     )
+    lines += _energy_summary(results)
 
     interventions = [
         r

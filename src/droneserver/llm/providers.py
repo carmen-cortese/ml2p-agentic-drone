@@ -579,6 +579,7 @@ class ModelSession:
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -589,6 +590,10 @@ class ModelSession:
         raise NotImplementedError
 
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
+        raise NotImplementedError
+
+    def record_user_message(self, text: str) -> None:
+        """Answer a reply that held no tool call (``LLM_FINISH_CHECK=1``)."""
         raise NotImplementedError
 
     def keep_first_tool_call_only(self) -> dict | None:
@@ -637,6 +642,7 @@ class OpenAICompatibleSession(ModelSession):
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         self.route = route
         self.provider = route.provider.name
@@ -649,6 +655,7 @@ class OpenAICompatibleSession(ModelSession):
         self._tool_choice = tool_choice
         self._endpoint_only = endpoint_only or []
         self._pinned_quantization = pinned_quantization
+        self._seed = seed
         self._messages: list[dict] = []
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         headers.update(route.provider.extra_headers)
@@ -674,9 +681,23 @@ class OpenAICompatibleSession(ModelSession):
             {"role": "user", "content": user_prompt},
         ]
 
+    async def warm_up(self, system_prompt: str, tools: list[ToolSpec]) -> None:
+        """Load the model and the part of the prompt every trial shares. Raises on failure.
+
+        One token is asked for and thrown away. The conversation is not touched.
+        """
+        body = self._body(tools)
+        body["messages"] = [{"role": "system", "content": system_prompt}, {"role": "user", "content": "Ready?"}]
+        body["max_tokens"] = 1
+        response = await asyncio.wait_for(self._http.post("/chat/completions", json=body), timeout=self._deadline_s)
+        response.raise_for_status()
+
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         content = result if isinstance(result, str) else json.dumps(result, default=str)
         self._messages.append({"role": "tool", "tool_call_id": call.call_id, "content": content})
+
+    def record_user_message(self, text: str) -> None:
+        self._messages.append({"role": "user", "content": text})
 
     def keep_first_tool_call_only(self) -> dict | None:
         if not self._messages or self._messages[-1].get("role") != "assistant":
@@ -711,6 +732,8 @@ class OpenAICompatibleSession(ModelSession):
             body["temperature"] = self._temperature
         if self._reasoning_effort:
             body["reasoning_effort"] = self._reasoning_effort
+        if self._seed is not None:
+            body["seed"] = self._seed
         if self._max_output_tokens:
             body["max_completion_tokens"] = self._max_output_tokens
         # Sent ALWAYS, never inherited. Providers disagree on the default -
@@ -935,6 +958,7 @@ class AnthropicSession(ModelSession):
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         self.route = route
         self.provider = route.provider.name
@@ -944,6 +968,8 @@ class AnthropicSession(ModelSession):
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens or 8192
         self._parallel_tool_calls = parallel_tool_calls
+        if seed is not None:
+            raise ProviderError("this provider takes no seed")
         self._tool_choice = tool_choice or "auto"
         self._pinned_quantization = pinned_quantization
         self._system = ""
@@ -968,6 +994,11 @@ class AnthropicSession(ModelSession):
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         content = result if isinstance(result, str) else json.dumps(result, default=str)
         self._pending_results.append({"type": "tool_result", "tool_use_id": call.call_id, "content": content})
+
+    def record_user_message(self, text: str) -> None:
+        if self._messages and not self._messages[-1].get("content"):
+            self._messages.pop()  # an empty reply cannot be sent back
+        self._messages.append({"role": "user", "content": text})
 
     def keep_first_tool_call_only(self) -> dict | None:
         if not self._messages or self._messages[-1].get("role") != "assistant":

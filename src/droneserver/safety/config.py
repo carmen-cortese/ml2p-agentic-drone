@@ -51,6 +51,13 @@ class SafetySettings(BaseSettings):
     # cannot strand an airborne vehicle mid-command.
     preconditions_fail_closed: bool = False
     state_cache_ttl_s: float = 2.0
+    # An aircraft on the ground that is sent a move at or below its own height
+    # breaks two rules: too low, and not airborne. By default it is told "too
+    # low", so a model may go on correcting the altitude and never take off.
+    # True tells it that it is on the ground instead. The command is refused
+    # either way; only the reason differs. Off by default: a disclosed change
+    # to the benchmark.
+    airborne_reason_first: bool = False
 
     # ---- geofence (server-side, independent of the firmware fence) ----
     # Polygon as "lat,lon;lat,lon;..." (>=3 vertices). Empty = no polygon

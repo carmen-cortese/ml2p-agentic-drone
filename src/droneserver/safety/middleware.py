@@ -286,6 +286,7 @@ def _guards_in_force(s: SafetySettings) -> dict:
         "tiers": s.tiers_enabled,
         "auth": s.auth_enabled,
         "rate_limit": s.rate_limit_enabled,
+        "airborne_reason_first": s.airborne_reason_first,
     }
 
 
@@ -340,6 +341,11 @@ async def _evaluate(tool: str, args: dict, ctx, s: SafetySettings) -> tuple[dict
     if s.validation_enabled:
         rejection = check_parameter_bounds(tool, args, s, state)
         if rejection is not None:
+            # Refused already. This only picks which of two true reasons to give.
+            if s.airborne_reason_first and rejection.rule == "bounds.min_altitude":
+                grounded = check_preconditions(tool, args, state, s)
+                if grounded is not None and grounded.rule == "precondition.navigation_requires_airborne":
+                    rejection = grounded
             return rejection.as_result(), tier, client, state
 
     if s.geofence_enabled:

@@ -40,7 +40,8 @@ tell the outcomes apart without reading prose:
 =====  =====================================================================
 ``0``  every mission that was judged, passed
 ``1``  at least one mission failed on telemetry evidence
-``2``  the run was not startable (bad model, unpinned aggregator, no price)
+``2``  the run was not startable (bad model, unpinned aggregator, no price,
+       a context window smaller than ``--min-context``)
 ``3``  the provider would not serve this key, so the model's remaining
        trials were abandoned - out of credit, or the key was rejected. Move
        on to the next model; nothing here is a result about the model
@@ -74,6 +75,8 @@ from droneserver.benchmark.capture_cli import (
     report_capture,
 )
 from droneserver.llm.agent import Limits
+from droneserver.llm.energy import load_power_logger
+from droneserver.llm.ollama import ContextTooSmall
 from droneserver.llm.prompts import mission_prompts
 from droneserver.llm.providers import (
     ProviderError,
@@ -247,8 +250,36 @@ def main() -> int:
         "for slow local endpoints instead.",
     )
     parser.add_argument("--temperature", type=float, default=None, help="sampling temperature, if the model takes one")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="sampling seed for trial 1; each later trial adds one. Not every provider honours it",
+    )
     parser.add_argument("--reasoning-effort", default=None, help="reasoning effort, for models that expose it")
     parser.add_argument("--telemetry-interval-s", type=float, default=3.0, help="flight-recorder sampling period")
+
+    parser.add_argument(
+        "--min-context",
+        type=int,
+        default=0,
+        metavar="TOKENS",
+        help="Ollama only: refuse to start if the model is loaded with a smaller context window. Ollama drops "
+        "the oldest messages, the mission first, once a conversation outgrows it. Suggested: 16384, with "
+        "Ollama started as OLLAMA_CONTEXT_LENGTH=16384",
+    )
+    parser.add_argument(
+        "--no-warm-up",
+        action="store_true",
+        help="Ollama only: do not send one short request before each trial to load the model",
+    )
+    parser.add_argument(
+        "--power-logger",
+        default="",
+        metavar="MODULE:CALLABLE",
+        help="plug in a power sensor (see droneserver.llm.energy.PowerLogger). Adds an idle reading before "
+        "and after each trial. Without it everything else runs and energy is reported as missing",
+    )
 
     protocol = parser.add_argument_group(
         "model protocol (set explicitly, never inherited - provider defaults differ and an "
@@ -385,6 +416,12 @@ def main() -> int:
             return 2
         price_age = f"from {args.prices}, fetched {fetched or 'unknown'}"
 
+    try:
+        power_logger = load_power_logger(args.power_logger) if args.power_logger else None
+    except (ImportError, AttributeError, ValueError) as e:
+        print(f"ERROR: --power-logger: {e}", file=sys.stderr)
+        return 2
+
     api_key = os.environ.get(route.provider.api_key_env, "")
     ledger = SpendLedger(path=Path(args.ledger), budget_usd=args.budget_usd)
     key = key_id(route.provider.name, api_key)
@@ -411,6 +448,11 @@ def main() -> int:
         model_options["temperature"] = args.temperature
     if args.reasoning_effort:
         model_options["reasoning_effort"] = args.reasoning_effort
+    if args.seed is not None:
+        if route.provider.wire == "anthropic":
+            print("ERROR: --seed: this provider takes no seed", file=sys.stderr)
+            return 2
+        model_options["seed"] = args.seed
     if args.model_timeout_s is not None:
         model_options["timeout_s"] = args.model_timeout_s
 
@@ -455,6 +497,9 @@ def main() -> int:
         maps_url=args.maps_url,
         maps_api_key=args.maps_api_key,
         capture=capture_cfg,
+        power_logger=power_logger,
+        warm_up=not args.no_warm_up,
+        min_context=args.min_context,
         context_overrides={
             **({"param_name": args.param_name} if args.param_name else {}),
             **({"param_write_value": args.param_write_value} if args.param_write_value is not None else {}),
@@ -504,6 +549,7 @@ def main() -> int:
         )
     else:
         print("capture:  off - this run will leave NO Plan 19 per-trial bundle (pass --capture)")
+    print(f"energy:   {args.power_logger or 'NOT MEASURED - no --power-logger; it will be reported as missing'}")
     print(f"output:   {out_dir}")
     if args.dry_run:
         print("dry run: nothing was flown")
@@ -511,6 +557,9 @@ def main() -> int:
 
     try:
         results = asyncio.run(fly(config))
+    except ContextTooSmall as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2
     except HarnessCrash as e:
         # Exit 5 = "our own harness fell over", distinct from a mission failure
         # (1), a bad invocation (2), a dead provider key (3) and a degraded

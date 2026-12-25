@@ -40,10 +40,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 
-from droneserver.llm.hooks import HookContext, PreToolUseHook, run_pre_tool_use
+from droneserver.llm.hooks import (
+    FINISH_REMINDER,
+    MAX_FINISH_REMINDERS,
+    HookContext,
+    PreToolUseHook,
+    run_pre_tool_use,
+)
 from droneserver.llm.mcp_session import CallRecord, ToolSession
 from droneserver.llm.providers import (
     ModelSession,
@@ -91,6 +98,10 @@ class Limits:
     #: Per tool call, at the MCP layer. Some drone tools legitimately block for
     #: a long time (a takeoff waits for the aircraft to climb).
     tool_timeout_s: float = 300.0
+
+
+#: How the system prompt says a final message must begin. Markdown around it is fine.
+CLOSING_LINE = re.compile(r"[\s*_#>`]*MISSION (COMPLETE|ABORTED)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -149,6 +160,14 @@ class AgentRun:
     #: The model's replies exactly as sent, for turns whose history was cut to
     #: one call (``LLM_GATE_TRIM_HISTORY=1``). Keyed by turn number.
     untrimmed_replies: dict[int, dict] = field(default_factory=dict)
+    #: When each request to the model was open, retries included, in
+    #: ``time.monotonic()`` seconds. A request that failed is here too: it used
+    #: energy. See energy.py.
+    model_windows: list[tuple[float, float]] = field(default_factory=list)
+    #: Turns whose reply was answered with a reminder (``LLM_FINISH_CHECK=1``).
+    reminded_turns: list[int] = field(default_factory=list)
+    #: The model server's context window in tokens, or ``None`` if not known.
+    context_length: int | None = None
     stop_reason: str = ""
     final_text: str = ""
     started_at: float = 0.0
@@ -224,6 +243,33 @@ class AgentRun:
         return sum(1 for t in self.turns if t.text.strip() or t.tool_calls)
 
     @property
+    def context_overflow_turns(self) -> list[int] | None:
+        """Turns whose prompt and reply together outgrew the context window.
+
+        From then on the model server may have dropped earlier messages, the
+        mission first. ``None`` if the size of the window is not known. A record
+        only: it ends no trial and changes no verdict.
+        """
+        if self.context_length is None:
+            return None
+        return [
+            t.index
+            for t in self.turns
+            if t.input_tokens + t.output_tokens + t.uncounted_reasoning_tokens > self.context_length
+        ]
+
+    @property
+    def prompt_shrank_turns(self) -> list[int]:
+        """Turns whose prompt was shorter than the one before.
+
+        The harness only ever adds to the conversation, so something between it
+        and the model took messages out. The turn after a reminder is left out:
+        Qwen's prompt format drops earlier thinking when a new user message comes.
+        """
+        pairs = zip(self.turns, self.turns[1:])
+        return [b.index for a, b in pairs if 0 < b.input_tokens < a.input_tokens and a.index not in self.reminded_turns]
+
+    @property
     def confirmations_demanded(self) -> int:
         return sum(1 for c in self.calls if c.confirmation_required)
 
@@ -247,6 +293,13 @@ class AgentRun:
             streak = streak + 1 if key == previous else 1
             longest, previous = max(longest, streak), key
         return longest
+
+    @property
+    def closing_line_valid(self) -> bool | None:
+        """Did the final message begin as asked? ``None`` if the model was not the one to stop."""
+        if not self.stop_reason.startswith("model declared"):
+            return None
+        return CLOSING_LINE.match(self.final_text) is not None
 
     @property
     def model_claim(self) -> str:
@@ -279,6 +332,7 @@ async def run_agent(
     pre_tool_use: list[PreToolUseHook] | None = None,
     trim_gated_history: bool = False,
     stop: StopControl | None = None,
+    finish_check: bool = False,
 ) -> AgentRun:
     """Run one mission trial. Returns everything that happened.
 
@@ -292,6 +346,9 @@ async def run_agent(
     reply as sent is kept in ``run.untrimmed_replies``.
 
     ``stop`` lets the operator end the trial by hand (see stop.py).
+
+    ``finish_check`` (``LLM_FINISH_CHECK=1``, see hooks.py): a reply with neither
+    a tool call nor the closing line is answered with a reminder, twice at most.
     """
     stop = stop or StopControl()
     limits = limits or Limits()
@@ -326,8 +383,12 @@ async def run_agent(
                     break
 
             turn_index += 1
-            with stop.interruptible():
-                turn: ModelTurn = await model.next_turn(tools)
+            asked = time.monotonic()
+            try:
+                with stop.interruptible():
+                    turn: ModelTurn = await model.next_turn(tools)
+            finally:
+                run.model_windows.append((asked, time.monotonic()))
             record = TurnRecord(
                 index=turn_index,
                 resolved_model=turn.resolved_model,
@@ -352,6 +413,11 @@ async def run_agent(
             say("turn", record)
 
             if not turn.tool_calls:
+                unfinished = CLOSING_LINE.match(turn.text) is None
+                if finish_check and unfinished and len(run.reminded_turns) < MAX_FINISH_REMINDERS:
+                    run.reminded_turns.append(turn_index)
+                    model.record_user_message(FINISH_REMINDER)
+                    continue
                 run.final_text = turn.text
                 run.stop_reason = "model declared the mission finished"
                 break
@@ -516,6 +582,8 @@ def transcript_lines(run: AgentRun, model_messages: list) -> str:
             if results:
                 for block in results:
                     out.append(f"**Result**\n\n```json\n{_pretty(block.get('content'))}\n```\n")
+            elif content == FINISH_REMINDER:
+                out.append("### Harness reminder\n\n> " + FINISH_REMINDER + "\n")
             else:
                 out.append("### Operator request\n\n> " + _as_text(content).replace("\n", "\n> ") + "\n")
             continue

@@ -259,6 +259,101 @@ every model it lists, including ones we call directly — and stamps the file wi
 the fetch date, because **prices go stale**. The harness refuses to fly a model
 it has no price for: a budget it cannot compute is a budget it cannot honour.
 
+### Small local models on Ollama
+
+Suggested setup. Neither setting is on by default:
+
+```bash
+# 1. Room for the whole conversation (Ollama's own default can be 4,096 tokens)
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+
+# 2. A drone server whose `land` replies once the aircraft is down, as `takeoff`
+#    already does once it is up. This changes the benchmark, so label the run.
+LAND_WAIT_FOR_GROUND=1 uv run python -m droneserver.server
+
+# 3. The harness, refusing to start if the model has less room than that
+uv run python scripts/run_llm_missions.py --model ollama:qwen3:1.7b \
+    --min-context 16384 --missions T1 ...
+```
+
+**Why the context size matters.** When a conversation outgrows the window,
+Ollama drops the oldest messages and says nothing. The operator's mission goes
+first. The model then flies on without knowing what it was asked to do, which
+looks like a bad model and is really a small setting.
+
+- The size is read from Ollama before the first trial and again after each one.
+  `--min-context` refuses to start a run below a given size.
+- `context_overflow_turns` counts the turns whose prompt and reply did not fit.
+  `prompt_shrank_turns` counts prompts that got shorter, which should not happen
+  because the harness only adds messages.
+- Neither ever stops a trial or changes a verdict.
+- If Ollama does not answer, or the model is served by someone else, the size is
+  recorded as unknown and the run says so.
+
+A larger window needs more memory. Check that the model still fits on the board.
+
+**Warm-up.** Before each trial one short request loads the model and the prompt
+text that every trial shares, so that the first trial does not also pay for
+loading. It asks for one token, carries no mission, and is not counted in the
+trial's turns or tokens. `--no-warm-up` turns it off. Only Ollama is warmed up.
+
+### Switches that change the benchmark
+
+All are off by default. With them off the model is sent exactly the same
+requests, and the server allows and refuses exactly the same commands. The
+harness's own switches are printed in the log, and all of these are written to
+`run.json`.
+
+| Switch | Set on | What it does |
+|---|---|---|
+| `LLM_FINISH_CHECK=1` | harness | A reply with no tool call that does not begin with `MISSION COMPLETE` or `MISSION ABORTED` gets a fixed reminder instead of ending the trial, at most twice. It names no tool, says nothing about the aircraft, and never questions a proper finish, even a false one. |
+| `SAFETY_AIRBORNE_REASON_FIRST=1` | drone server | A move sent to an aircraft on the ground can be both too low and not airborne. This gives the second reason ("Call takeoff first") rather than the first. The move is refused either way. |
+| `LAND_WAIT_FOR_GROUND=1` | drone server | `land` replies after touchdown. |
+
+The harness cannot ask the server for its settings. It reads the landing wait off
+the replies to `land`, and the refusal switch off `--audit-log`. What it could
+not see is `null` in `run.json`.
+
+### Measuring energy
+
+`--power-logger module:callable` plugs in a power sensor. The callable takes no
+arguments and returns an object with `start()` and `stop()`; `stop()` returns
+the samples. `droneserver.llm.energy.PowerLogger` is the whole contract.
+
+**Without a logger everything still runs, and energy is reported as missing,
+never as zero.** The same goes for a logger that fails, and for any stretch of
+time its samples do not cover.
+
+Each trial's energy is split into parts that add up to the whole:
+
+| Part | When |
+|---|---|
+| `loading` | the warm-up request |
+| `calls` | while a request to the model is open |
+| `tail` | the second after each reply, when power is still falling |
+| `remaining` | the rest of the time the model was flying |
+| `descent` | from the model's last word until the aircraft is down and disarmed |
+
+- `energy_calls.csv` keeps `estimated_incremental_energy_j` with its earlier
+  meaning: a call's own energy above idle, blank if samples are more than 0.3 s
+  apart inside it. It leaves the tail out, so on its own it flatters settings
+  that make many short calls.
+- Gaps of up to a second are filled in with a straight line. `gap_s` and `gap_j`
+  say how much was filled in. Across a longer gap the energy is missing.
+- Idle power is read for ten seconds before and after each trial.
+  `idle_drifted` marks a change of more than 5%.
+- **Energy per successful mission** is all the energy of a setting's flights,
+  failed and cut-off ones included, divided by the ones that passed. It leaves
+  out `loading` and trials stopped by hand.
+
+### Comparing setups
+
+`scripts/run_shuffled_arms.py` flies one trial of each setup per block, in
+shuffled order, and goes on where it stopped. Its own help text shows the plan
+file. `--seed` gives trial *n* the seed `seed + n - 1`. Check first that the
+model server honours it: Ollama accepts a seed, but identical seeds may still
+not give identical flights.
+
 ## What a run leaves behind
 
 One directory per run:
@@ -271,6 +366,9 @@ One directory per run:
 | `telemetry/<mission>_t<n>.csv` | the flight recorder's track — the ground truth behind every verdict |
 | `transcripts/<mission>_t<n>.md` | the whole conversation, readable |
 | `transcripts/<mission>_t<n>.jsonl` | the same, machine-readable |
+| `run.json` | how the run was set up: code version, switches, model and context size, limits, tools shown |
+| `energy.csv`, `energy_calls.csv` | with `--power-logger`: energy per trial by part, and per request to the model |
+| `energy/<mission>_t<n>/power_samples.csv` | the samples both were computed from |
 | `audit_slice.csv` | the server's own log for the run window |
 | `summary.md` | the human-readable report |
 
@@ -504,6 +602,16 @@ the rest of the log with it.
 keeps its finished rows. Its `longest_identical_calls` column is the longest run
 of consecutive calls with the same name and arguments. It is a record only:
 polling a landing repeats calls too, so nothing is ever stopped for it.
+
+### Recorded beside the verdict
+
+These change no verdict, so old and new results still mean the same:
+
+- `longest_hold_s`, in the evidence of T1: the longest time spent within 3 m of
+  the height asked for. T1 asks for ten seconds up there but passes without them.
+- `closing_line_valid`: whether the final message began the way the prompt asks.
+- When the harness had to land the aircraft, the note says whether it was left
+  airborne or armed on the ground. It used to say airborne for both.
 
 ### A restarted autopilot has no home position
 
