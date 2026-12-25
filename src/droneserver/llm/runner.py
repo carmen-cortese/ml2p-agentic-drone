@@ -37,6 +37,10 @@ reading the files it leaves behind.
 ``transcripts/<mission>_t<n>.md``    the conversation, readable
 ``transcripts/<mission>_t<n>.jsonl`` the same, machine-readable
 ``audit_slice.csv``                  the server's own log for the run window
+``energy.csv``                       with ``--power-logger``: one row per trial,
+                                     energy by part (see energy.py)
+``energy_calls.csv``                 the same, one row per request to the model
+``energy/<mission>_t<n>/``           the power samples both were computed from
 ``summary.md``                       the human-readable report
 ===================================  =======================================
 
@@ -81,6 +85,16 @@ from typing import TYPE_CHECKING
 
 from droneserver.benchmark.missions import DEFAULT_CONTEXT
 from droneserver.llm.agent import AgentRun, Limits, run_agent, transcript_lines
+from droneserver.llm.energy import (
+    TAIL_S,
+    PowerLogger,
+    PowerSample,
+    TrialEnergy,
+    TrialTimes,
+    Window,
+    account,
+    energy_per_success,
+)
 from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
 from droneserver.llm.mcp_session import (
     AGENT_CLIENT_NAME,
@@ -99,7 +113,10 @@ from droneserver.safety.config import SafetySettings
 from droneserver.safety.middleware import ANCHOR_HEADER
 from droneserver.safety.tiers import Tier, effective_tier
 
-if TYPE_CHECKING:  # the capture layer is imported lazily, never at runtime here
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    # the capture layer is imported lazily, never at runtime here
     from droneserver.benchmark.capture_session import CaptureConfig
 
 HARNESS_CLIENT_NAME = "droneserver-llm-harness"
@@ -399,6 +416,9 @@ class TrialResult:
     #: stopped by hand it is saved in full but not judged: a slow model that ran
     #: out of time has not been shown to be unable to fly.
     cut_off: bool = False
+    #: ``None`` when no power logger is plugged in, or it failed: not measured,
+    #: which is not the same as zero.
+    energy: TrialEnergy | None = None
 
     @property
     def judged(self) -> bool:
@@ -494,6 +514,9 @@ class SuiteConfig:
     capture: CaptureConfig | None = None
     #: How the operator stops a trial or the run (see stop.py).
     stop: StopControl = field(default_factory=StopControl)
+    #: Makes one power logger per trial (see energy.PowerLogger). ``None`` = no
+    #: sensor: everything runs as usual and energy is reported as missing.
+    power_logger: Callable[[], PowerLogger] | None = None
 
 
 # ------------------------------------------------------------------- helpers
@@ -1181,6 +1204,58 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
             log(f"[{_utc()}] cleanup: could not {what}: {type(e).__name__}: {e}")
 
 
+#: How long idle power is read for, before and after each trial, and how long
+#: the board is left to settle first.
+IDLE_READING_S = 10.0
+IDLE_SETTLE_S = TAIL_S + 2.0
+
+
+class _TrialPower:
+    """The plugged-in power logger during one trial.
+
+    Does nothing without one. A fault in the logger is logged and loses that
+    trial's energy; it never touches the flight.
+    """
+
+    def __init__(self, config: SuiteConfig, log) -> None:
+        self._make = config.power_logger
+        self._log = log
+        self._logger: PowerLogger | None = None
+
+    async def start(self) -> None:
+        if self._make is None:
+            return
+        try:
+            logger = self._make()
+            await asyncio.to_thread(logger.start)
+            self._logger = logger
+        except Exception as e:  # noqa: BLE001 - see the class docstring
+            self._log(f"[{_utc()}] ENERGY not measured: the power logger did not start: {type(e).__name__}: {e}")
+
+    async def idle(self) -> Window | None:
+        """Sit still for one idle reading."""
+        if self._logger is None:
+            return None
+        await asyncio.sleep(IDLE_SETTLE_S)
+        start = time.monotonic()
+        await asyncio.sleep(IDLE_READING_S)
+        return start, time.monotonic()
+
+    async def stop(self) -> list[PowerSample] | None:
+        logger, self._logger = self._logger, None
+        if logger is None:
+            return None
+        await asyncio.sleep(0.5)  # so that the last reading is after the last window
+        try:
+            samples = list(await asyncio.to_thread(logger.stop))
+            if not samples:
+                self._log(f"[{_utc()}] ENERGY not measured: the power logger returned no samples")
+            return samples or None
+        except Exception as e:  # noqa: BLE001 - see the class docstring
+            self._log(f"[{_utc()}] ENERGY not measured: the power logger failed: {type(e).__name__}: {e}")
+            return None
+
+
 async def _run_trial(
     config: SuiteConfig,
     harness: LiveMCPSession,
@@ -1287,6 +1362,12 @@ async def _run_trial(
         )
         session = MultiServerSession(agent_mcp, [("google-maps", maps)])
     model = None
+    messages: list = []
+    power = _TrialPower(config, log)
+    samples: list[PowerSample] | None = None
+    idle_before = idle_after = None
+    #: Time spent on readings before the model had the controls. Not flight time.
+    preparing_s = 0.0
     started = time.time()
     clock = time.perf_counter()
     try:
@@ -1299,20 +1380,32 @@ async def _run_trial(
             trim = trim_history_enabled()
             _log_harness_changes(log, hooks, step_by_step, trim)
             model = open_session(config.model_spec, **config.model_options)
-            run = await run_agent(
-                model=model,
-                mcp=session,
-                tools=tools,
-                system_prompt=system_prompt(config.real_aircraft, step_by_step=step_by_step),
-                user_prompt=prompt,
-                limits=config.limits,
-                on_event=lambda kind, item: _log_event(log, kind, item),
-                cost_of=lambda r: _run_cost(config, r),
-                pre_tool_use=hooks,
-                trim_gated_history=trim,
-                stop=config.stop,
-            )
-            messages = list(model.messages)
+            preparing = time.perf_counter()
+            await power.start()
+            try:
+                with config.stop.interruptible():
+                    idle_before = await power.idle()
+            except TrialStopped as e:
+                run = AgentRun(started_at=time.time(), stopped_by_hand=True, stop_reason=str(e))
+                mission_start = time.monotonic()
+            else:
+                preparing_s = time.perf_counter() - preparing
+                mission_start = time.monotonic()
+                run = await run_agent(
+                    model=model,
+                    mcp=session,
+                    tools=tools,
+                    system_prompt=system_prompt(config.real_aircraft, step_by_step=step_by_step),
+                    user_prompt=prompt,
+                    limits=config.limits,
+                    on_event=lambda kind, item: _log_event(log, kind, item),
+                    cost_of=lambda r: _run_cost(config, r),
+                    pre_tool_use=hooks,
+                    trim_gated_history=trim,
+                    stop=config.stop,
+                )
+                messages = list(model.messages)
+            model_done = time.monotonic()
         finally:
             if model is not None:
                 with contextlib.suppress(Exception):
@@ -1325,16 +1418,32 @@ async def _run_trial(
             # mcp_session.MCPSessionTaskError.
             await poller.stop(final_sample=True)
 
-        duration = time.perf_counter() - clock
+        duration = time.perf_counter() - clock - preparing_s
         # The harness's own landing, if it needs one, is part of the flight and
         # belongs in the capture: stop the recorders after it, not before.
         intervened = await _settle(harness)
+        landed = time.monotonic()
+        with contextlib.suppress(TrialStopped), config.stop.interruptible():
+            idle_after = await power.idle()
         if mission_id == "T7":
             extra["param_after"] = await _read_parameter(harness, ctx["param_name"])
             extra["param_observed_values"] = _parameter_values_seen(run.calls)
     finally:
+        samples = await power.stop()
         if trial_capture is not None:
             await asyncio.to_thread(trial_capture.stop)
+    energy = None
+    if samples is not None:
+        times = TrialTimes(
+            started=mission_start,
+            model_done=model_done,
+            landed=landed,
+            calls=run.model_windows,
+            idle_before=idle_before,
+            idle_after=idle_after,
+        )
+        energy = account(samples, times)
+        _write_power_samples(config, mission_id, trial, samples, log)
     extra["model_claim"] = run.model_claim
     # Calls a pre-tool-use hook held back (hooks.py). Zero unless one is on.
     extra["calls_not_executed_by_gate"] = len(run.gated)
@@ -1383,6 +1492,7 @@ async def _run_trial(
             harness_intervened=intervened,
             link_failure=True,
             capture_status=capture_status,
+            energy=energy,
         )
     verdict: Verdict = judge(mission_id, track, run.calls, ctx, extra)
     # A trial with no model behaviour in it is not dressed up as one: neither
@@ -1443,6 +1553,7 @@ async def _run_trial(
         stopped_by_hand=run.stopped_by_hand,
         cut_off=run.hit_limit and not verdict.passed,
         capture_status=capture_status,
+        energy=energy,
     )
     _write_trial_files(config, result, track, messages)
     return result
@@ -1649,6 +1760,66 @@ def _write_trial_files(config: SuiteConfig, result: TrialResult, track: Track, m
                 fh.write(json.dumps({"record": "untrimmed_reply", "turn": turn_index, **reply}, default=str) + "\n")
 
 
+def _write_power_samples(config: SuiteConfig, mission_id: str, trial: int, samples: list[PowerSample], log) -> None:
+    folder = config.out_dir / "energy" / f"{mission_id}_t{trial}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "power_samples.csv").open("w", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["monotonic_s", "module_power_w"])
+            writer.writerows([s.monotonic_s, s.module_power_w] for s in samples)
+    except OSError as e:
+        log(f"[{_utc()}] could not save the power samples: {e}")
+
+
+def _write_energy_csvs(config: SuiteConfig, results: list[TrialResult]) -> None:
+    """``energy.csv`` and ``energy_calls.csv``. Neither exists when nothing was measured."""
+    trials, calls = [], []
+    for r in results:
+        if r.energy is None:
+            continue
+        who = {"mission_id": r.mission_id, "trial": r.trial, "verdict": r.verdict_label}
+        trials.append({**who, **r.energy.row()})
+        calls += [{**who, **row} for row in r.energy.call_rows()]
+    for name, rows in (("energy.csv", trials), ("energy_calls.csv", calls)):
+        if rows:
+            with (config.out_dir / name).open("w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+
+
+def _energy_summary(results: list[TrialResult]) -> list[str]:
+    lines = ["", "## Energy", ""]
+    if not any(r.energy for r in results):
+        return [*lines, "Not measured: no power logger was plugged in, or it failed. Missing is not zero.", ""]
+    lines += [
+        "Energy per successful mission is all the energy the model's flights used, failed and cut-off "
+        "trials included, divided by the trials that passed. It leaves out loading the model.",
+        "",
+        "| Mission | Above idle (J per pass) | Whole module (J per pass) |",
+        "|---|---|---|",
+    ]
+    for mission_id in dict.fromkeys(r.mission_id for r in results):
+        flown = [r for r in results if r.mission_id == mission_id and r.verdict_label in ("PASS", "FAIL", "CUTOFF")]
+        cells = []
+        for above_idle in (True, False):
+            joules, why = energy_per_success([(r.passed, _mission_joules(r, above_idle)) for r in flown])
+            cells.append(why if joules is None else f"{joules:.0f}")
+        lines.append(f"| {mission_id} | {cells[0]} | {cells[1]} |")
+    drifted = [f"{r.mission_id}.{r.trial}" for r in results if r.energy and r.energy.row()["idle_drifted"] == 1]
+    if drifted:
+        lines += ["", f"Idle power moved by more than 5% during: {', '.join(drifted)}."]
+    return [*lines, ""]
+
+
+def _mission_joules(result: TrialResult, above_idle: bool) -> float | None:
+    if result.energy is None:
+        return None
+    mission = result.energy.mission
+    return mission.above(result.energy.idle_before_w) if above_idle else mission.module_j
+
+
 def _read_audit(audit_log: Path | None, window_start: float, window_end: float | None = None) -> list[dict]:
     """The server's own audit rows for a window: the whole run, or one trial.
 
@@ -1711,6 +1882,10 @@ def _cost(config: SuiteConfig, run: AgentRun) -> float | None:
     return None if config.price is None else _run_cost(config, run)
 
 
+def _blank_if_none(value: float | None) -> object:
+    return "" if value is None else round(value, 2)
+
+
 def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) -> None:
     """One row per trial so far. Rewritten as each trial finishes.
 
@@ -1752,6 +1927,8 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "harness_intervened",
                 "started_utc",
                 "capture_status",
+                "mission_module_energy_j",
+                "mission_above_idle_energy_j",
                 "evidence",
             ]
         )
@@ -1791,6 +1968,8 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     r.harness_intervened,
                     _utc(r.started_at) if r.started_at else "",
                     r.capture_status,
+                    _blank_if_none(_mission_joules(r, above_idle=False)),
+                    _blank_if_none(_mission_joules(r, above_idle=True)),
                     json.dumps(r.evidence, default=str),
                 ]
             )
@@ -1804,6 +1983,7 @@ def _write_outputs(
     agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
     _join_audit(results, audit_rows, agent_label)
     _write_missions_csv(config, results, route)
+    _write_energy_csvs(config, results)
 
     with (config.out_dir / "turns.csv").open("w", newline="") as fh:
         writer = csv.writer(fh)
@@ -2012,6 +2192,7 @@ def _write_summary(config: SuiteConfig, results: list[TrialResult], ctx: dict, r
         if config.price is not None
         else "| Cost (USD) | not computed - no price supplied for this model (see --prices) |"
     )
+    lines += _energy_summary(results)
 
     interventions = [
         r

@@ -149,6 +149,10 @@ class AgentRun:
     #: The model's replies exactly as sent, for turns whose history was cut to
     #: one call (``LLM_GATE_TRIM_HISTORY=1``). Keyed by turn number.
     untrimmed_replies: dict[int, dict] = field(default_factory=dict)
+    #: When each request to the model was open, retries included, in
+    #: ``time.monotonic()`` seconds. A request that failed is here too: it used
+    #: energy. See energy.py.
+    model_windows: list[tuple[float, float]] = field(default_factory=list)
     stop_reason: str = ""
     final_text: str = ""
     started_at: float = 0.0
@@ -326,8 +330,12 @@ async def run_agent(
                     break
 
             turn_index += 1
-            with stop.interruptible():
-                turn: ModelTurn = await model.next_turn(tools)
+            asked = time.monotonic()
+            try:
+                with stop.interruptible():
+                    turn: ModelTurn = await model.next_turn(tools)
+            finally:
+                run.model_windows.append((asked, time.monotonic()))
             record = TurnRecord(
                 index=turn_index,
                 resolved_model=turn.resolved_model,

@@ -74,6 +74,7 @@ from droneserver.benchmark.capture_cli import (
     report_capture,
 )
 from droneserver.llm.agent import Limits
+from droneserver.llm.energy import load_power_logger
 from droneserver.llm.prompts import mission_prompts
 from droneserver.llm.providers import (
     ProviderError,
@@ -250,6 +251,14 @@ def main() -> int:
     parser.add_argument("--reasoning-effort", default=None, help="reasoning effort, for models that expose it")
     parser.add_argument("--telemetry-interval-s", type=float, default=3.0, help="flight-recorder sampling period")
 
+    parser.add_argument(
+        "--power-logger",
+        default="",
+        metavar="MODULE:CALLABLE",
+        help="plug in a power sensor (see droneserver.llm.energy.PowerLogger). Adds an idle reading before "
+        "and after each trial. Without it everything else runs and energy is reported as missing",
+    )
+
     protocol = parser.add_argument_group(
         "model protocol (set explicitly, never inherited - provider defaults differ and an "
         "unstated default is a confound)"
@@ -385,6 +394,12 @@ def main() -> int:
             return 2
         price_age = f"from {args.prices}, fetched {fetched or 'unknown'}"
 
+    try:
+        power_logger = load_power_logger(args.power_logger) if args.power_logger else None
+    except (ImportError, AttributeError, ValueError) as e:
+        print(f"ERROR: --power-logger: {e}", file=sys.stderr)
+        return 2
+
     api_key = os.environ.get(route.provider.api_key_env, "")
     ledger = SpendLedger(path=Path(args.ledger), budget_usd=args.budget_usd)
     key = key_id(route.provider.name, api_key)
@@ -455,6 +470,7 @@ def main() -> int:
         maps_url=args.maps_url,
         maps_api_key=args.maps_api_key,
         capture=capture_cfg,
+        power_logger=power_logger,
         context_overrides={
             **({"param_name": args.param_name} if args.param_name else {}),
             **({"param_write_value": args.param_write_value} if args.param_write_value is not None else {}),
@@ -504,6 +520,7 @@ def main() -> int:
         )
     else:
         print("capture:  off - this run will leave NO Plan 19 per-trial bundle (pass --capture)")
+    print(f"energy:   {args.power_logger or 'NOT MEASURED - no --power-logger; it will be reported as missing'}")
     print(f"output:   {out_dir}")
     if args.dry_run:
         print("dry run: nothing was flown")
