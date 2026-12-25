@@ -1242,6 +1242,9 @@ async def _run_trial(
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
             include_drone_state = drone_state_enabled()
+            if include_drone_state and config.recorder_api_key in ("", config.api_key):
+                log("    LLM_DRONE_STATE IGNORED: it needs a separate --recorder-api-key (see docs)")
+                include_drone_state = False
             _log_harness_changes(log, hooks, step_by_step, trim, include_drone_state)
             model = open_session(config.model_spec, **config.model_options)
             run = await run_agent(
@@ -1479,7 +1482,7 @@ def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, dro
     if step_by_step:
         log("    step-by-step line ADDED to the system prompt (disclosed change to the benchmark)")
     if drone_state:
-        log("    LLM_DRONE_STATE ON: cached telemetry added to MCP replies (disclosed change to the benchmark)")
+        log("    LLM_DRONE_STATE ON: state read after each MCP call added to its reply (disclosed change)")
     if trim:
         if hooks:
             log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")
