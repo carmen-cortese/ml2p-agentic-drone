@@ -100,6 +100,11 @@ def one_call_per_turn_enabled() -> bool:
     return _env_flag("LLM_ONE_CALL_PER_TURN")
 
 
+def drone_state_enabled() -> bool:
+    """``LLM_DRONE_STATE=1`` adds observed drone state to model-facing MCP replies."""
+    return _env_flag("LLM_DRONE_STATE")
+
+
 def step_prompt_enabled() -> bool:
     """``LLM_STEP_PROMPT=1`` adds the one-step-at-a-time line to the system prompt.
 

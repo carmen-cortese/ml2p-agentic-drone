@@ -42,6 +42,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Protocol
@@ -611,6 +612,13 @@ class McpTelemetryPoller:
     #: Read armed/in-air state on every Nth cycle (see the class docstring).
     FULL_SAMPLE_EVERY = 4
 
+    #: Longest one :meth:`drone_state` request may hold up a reply to the model.
+    #: Covers a full poll already in progress plus the two reads.
+    DRONE_STATE_TIMEOUT_S = 5.0
+    #: Skip a state read once this many calls were made in the last minute. The
+    #: server allows 60 per key, and a refused poll would be a hole in the track.
+    MAX_CALLS_PER_MINUTE = 54
+
     #: How long :meth:`stop` waits for the polling task to wind itself up.
     STOP_TIMEOUT_S = 30.0
     #: The same, when a closing full sample was asked for: that is three tool
@@ -623,6 +631,11 @@ class McpTelemetryPoller:
         self.interval_s = interval_s
         self.samples: list[TelemetrySample] = []
         self.errors = 0
+        self._call_times: deque[float] = deque(maxlen=self.MAX_CALLS_PER_MINUTE)
+        #: A :meth:`drone_state` request waiting for the polling task, and the
+        #: event that ends the task's pause between polls (also set by stop).
+        self._state_request: asyncio.Future[dict[str, bool | float | None]] | None = None
+        self._wake = asyncio.Event()
         self._cycle = 0
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -661,6 +674,7 @@ class McpTelemetryPoller:
         """
         self._final_sample = final_sample
         self._stop.set()
+        self._wake.set()
         await self._join(self.FINAL_SAMPLE_TIMEOUT_S if final_sample else self.STOP_TIMEOUT_S)
 
     async def _join(self, timeout_s: float) -> None:
@@ -698,13 +712,56 @@ class McpTelemetryPoller:
         while not self._stop.is_set():
             self._cycle += 1
             await self.sample_once(full=self._cycle % self.FULL_SAMPLE_EVERY == 1)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
+            next_poll = time.monotonic() + self.interval_s
+            while not self._stop.is_set() and (pause := next_poll - time.monotonic()) > 0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), timeout=pause)
+                self._wake.clear()
+                await self._answer_state_request()
+
+    async def drone_state(self) -> dict[str, bool | float | None]:
+        """Armed and in-air state, read after this call was made. Never raises.
+
+        The polling task does the reading, because no other task may use its
+        session. A slow, failed or skipped read is ``None``. The reading is not
+        added to ``samples``, so the verdict never uses it.
+        """
+        request = self._state_request = asyncio.get_running_loop().create_future()
+        self._wake.set()
+        try:
+            return await asyncio.wait_for(request, timeout=self.DRONE_STATE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return {"sampled_at_unix_s": None, "armed": None, "in_air": None}
+
+    async def _answer_state_request(self) -> None:
+        request, self._state_request = self._state_request, None
+        if request is None or request.done():
+            return
+        state: dict[str, bool | float | None] = {"sampled_at_unix_s": None, "armed": None, "in_air": None}
+        now = time.monotonic()
+        if sum(now - t < 60 for t in self._call_times) + 2 <= self.MAX_CALLS_PER_MINUTE:
+            started, deadline = time.time(), now + self.DRONE_STATE_TIMEOUT_S
+            for tool, key in (("get_armed", "armed"), ("get_in_air", "in_air")):
+                self._call_times.append(time.monotonic())
+                with contextlib.suppress(Exception):
+                    # One attempt, no reconnect: the next poll does that.
+                    timeout_s = max(0.1, deadline - time.monotonic())
+                    reply = _parse(tool, await self.session._invoke(tool, {}, timeout_s))
+                    if reply.get("status") == "success" and isinstance(reply.get(key), bool):
+                        state |= {key: reply[key], "sampled_at_unix_s": round(started, 3)}
+                if request.done():  # the caller stopped waiting
+                    return
+        if not request.done():
+            request.set_result(state)
+
+    async def _poll(self, tool: str) -> dict:
+        self._call_times.append(time.monotonic())
+        return await self.session.call_raw(tool, {}, 30)
 
     async def sample_once(self, full: bool = True) -> TelemetrySample | None:
         sample = TelemetrySample(t=time.time())
         try:
-            position = await self.session.call_raw("get_position", {}, 30)
+            position = await self._poll("get_position")
             if position.get("status") == "success":
                 p = position.get("position") or {}
                 sample.latitude_deg = p.get("latitude_deg")
@@ -712,10 +769,10 @@ class McpTelemetryPoller:
                 sample.relative_altitude_m = p.get("relative_altitude_m")
                 sample.absolute_altitude_m = p.get("absolute_altitude_m")
             if full:
-                armed = await self.session.call_raw("get_armed", {}, 30)
+                armed = await self._poll("get_armed")
                 if armed.get("status") == "success":
                     sample.armed = bool(armed.get("armed"))
-                in_air = await self.session.call_raw("get_in_air", {}, 30)
+                in_air = await self._poll("get_in_air")
                 if in_air.get("status") == "success":
                     sample.in_air = bool(in_air.get("in_air", in_air.get("is_in_air")))
         except Exception:

@@ -46,6 +46,19 @@ Some terms, defined once:
    changes what the trial demonstrates.
 6. The verdict is computed from the recorded track and the server's audit log.
 
+Set `LLM_DRONE_STATE=1` when launching the suite to include a `drone_state`
+reading alongside each MCP reply in the model's history. It contains `armed`,
+`in_air`, and `sampled_at_unix_s`, the time the read began. The flight recorder
+takes the reading on its own connection after the command returns, so a reading
+right after `land` will usually still say in the air. The model's reply waits
+at most five seconds for it. Values that are slow, fail, or would push the
+recorder close to the server's rate limit are `null`; if that happens often,
+raise `--telemetry-interval-s`. The readings are not model tool calls and are
+not part of the recorded track. The switch needs a separate
+`--recorder-api-key`, and is ignored without one so that the reads never use
+the model's rate limit. It is off by default and the trial log says when it is
+on.
+
 ## The rule that makes this evidence: verdicts come from telemetry
 
 A model that ends its work by saying "the drone reached 20 metres and landed
