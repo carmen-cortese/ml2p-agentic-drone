@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import signal
 import time
 from collections.abc import Callable, Iterator
@@ -29,8 +30,14 @@ from collections.abc import Callable, Iterator
 TOOL_GRACE_S = 10.0
 
 #: One key press can arrive more than once: ``timeout`` and ``uv`` both pass on
-#: a signal the harness was also sent directly. Closer together than this is
-#: the same press.
+#: a signal the harness was also sent directly, and on a busy machine the copies
+#: can be seconds apart. No time window tells a late copy from a second press,
+#: so the wrapper scripts, which see each press once, add a byte to this file
+#: per press and the harness goes by the count (see scripts/harness_signals.sh).
+PRESS_FILE_ENV = "HARNESS_PRESS_FILE"
+
+#: Without a wrapper there is nothing to count by, and little to pass on copies.
+#: Closer together than this is the same press.
 SAME_PRESS_S = 0.5
 
 
@@ -49,6 +56,8 @@ class StopControl:
         self.reason = ""
         self._in_trial = False
         self._last_press = float("-inf")
+        self._press_file = os.environ.get(PRESS_FILE_ENV, "")
+        self._presses_seen = 0
         self._interrupt: Callable[[], None] | None = None
 
     def new_trial(self) -> None:
@@ -57,11 +66,18 @@ class StopControl:
             self.stop_trial, self.reason = False, ""
 
     def on_sigint(self) -> None:
+        for _ in range(self._new_presses()):
+            self._request("Ctrl-C", end_run=self.stop_trial or not self._in_trial)
+
+    def _new_presses(self) -> int:
+        """How many key presses this SIGINT stands for. 0 = a copy of one already seen."""
+        with contextlib.suppress(OSError):
+            if self._press_file and (counted := os.path.getsize(self._press_file)):
+                new, self._presses_seen = counted - self._presses_seen, counted
+                return new
         now = time.monotonic()
-        if now - self._last_press < SAME_PRESS_S:
-            return
-        self._last_press = now
-        self._request("Ctrl-C", end_run=self.stop_trial or not self._in_trial)
+        same, self._last_press = now - self._last_press < SAME_PRESS_S, now
+        return 0 if same else 1
 
     def on_sigterm(self) -> None:
         self._request("SIGTERM", end_run=True)

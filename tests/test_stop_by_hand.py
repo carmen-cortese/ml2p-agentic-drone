@@ -230,6 +230,27 @@ def test_one_key_press_delivered_twice_is_one_press():
     assert not stop.stop_trial, "stopping one trial must not stop the next"
 
 
+def test_late_copies_of_a_press_are_not_a_second_press(monkeypatch, tmp_path):
+    """Under a wrapper the press count decides, however slowly the copies arrive."""
+    presses = tmp_path / "presses"
+    presses.write_text("")
+    monkeypatch.setenv("HARNESS_PRESS_FILE", str(presses))
+    monkeypatch.setattr("droneserver.llm.stop.SAME_PRESS_S", 0.0)  # every copy is "late"
+    stop = StopControl()
+    stop.new_trial()
+    presses.write_text("x")
+    for _ in range(4):
+        stop.on_sigint()
+    assert stop.stop_trial and not stop.end_run
+    stop.new_trial()
+    stop.on_sigint()  # a copy so late that the next trial has begun
+    assert not stop.stop_trial
+
+    presses.write_text("xxx")  # two presses before the harness got to run
+    stop.on_sigint()
+    assert stop.end_run
+
+
 async def test_a_limit_is_cutoff_not_fail_and_not_in_the_pass_rate(suite):
     cfg, _ = await suite([[_turn("takeoff")] * 3], limits=Limits(max_turns=2))
     (row,) = _rows(cfg)
@@ -315,7 +336,7 @@ def test_every_wrapper_runs_the_harness_through_the_helper():
 
 #: Stands in for the harness: takes 1.5 s to "land" after a signal, then says so.
 FAKE_HARNESS = """
-import signal, sys, time
+import os, signal, sys, time
 got = []
 signal.signal(signal.SIGINT, lambda *_: got.append("INT"))
 signal.signal(signal.SIGTERM, lambda *_: got.append("TERM"))
@@ -324,7 +345,8 @@ end = time.monotonic() + 20
 while time.monotonic() < end and not got:
     time.sleep(0.02)
 time.sleep(1.5)
-print("PASS landed after", ",".join(sorted(set(got))), len(got))
+presses = os.path.getsize(os.environ["HARNESS_PRESS_FILE"])
+print("PASS landed after", ",".join(sorted(set(got))), "presses", presses)
 sys.exit(6 if "TERM" in got else 0)
 """
 
@@ -363,7 +385,7 @@ def test_signals_reach_the_harness_through_a_wrapper(tmp_path, limit, send, to_g
     if to_group:
         while "wrapper saw" not in lines[-1]:
             lines.append(process.stdout.readline())
-        assert "landed after INT" in "".join(lines), "Ctrl-C did not reach the harness"
+        assert "landed after INT presses 1" in "".join(lines), "Ctrl-C did not reach the harness"
         while "ready" not in lines[-1]:  # the second trial's harness is up
             lines.append(process.stdout.readline())
         os.kill(process.pid, signal.SIGTERM)
