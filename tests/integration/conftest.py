@@ -12,7 +12,9 @@ Guardrails: this harness only ever talks to the throwaway local docker SITL.
 It must never be pointed at a real drone or the production server.
 """
 
+import contextlib
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -213,11 +215,10 @@ def sitl():
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
-@pytest.fixture(scope="module")
-def droneserver_url(sitl, tmp_path_factory):
-    """droneserver subprocess (SSE) connected to the docker SITL; yields base SSE URL."""
+@contextlib.contextmanager
+def running_server(sitl, workdir: Path, **extra_env: str):
+    """droneserver subprocess (SSE) connected to the docker SITL; yields its SSE URL."""
     port = _free_port()
-    workdir = tmp_path_factory.mktemp("droneserver")
     env = dict(
         os.environ,
         MCP_HOST="127.0.0.1",
@@ -232,19 +233,7 @@ def droneserver_url(sitl, tmp_path_factory):
         # tests "failed" while talking to a simulator 8000 km away.
         MAVSDK_SERVER_PORT=str(_free_port()),
         FLIGHT_LOG_DIR=str(workdir / "flight_logs"),
-        # The functional suites run many critical-tool round-trips back to
-        # back, which would legitimately trip the default critical budget
-        # (6/60s). The rate limiter itself is covered by unit tests and by the
-        # adversarial suite (case G1); throttling the functional tests would
-        # only make them flaky. Everything else keeps its production default.
-        SAFETY_RATE_LIMIT_CRITICAL_CALLS="100",
-        # 2026-08-16: the unconfigured-install default tightened from control
-        # to telemetry (independent-review recommendation), which read-onlys
-        # every command tool for this keyless functional fixture. These suites
-        # test the tools, not authentication - the auth path has its own keys
-        # and its own suite (SAFETY_ENV / test_adversarial_sitl.py) - so the
-        # documented override restores command scope for the test client.
-        SAFETY_UNAUTHENTICATED_SCOPE="control",
+        **extra_env,
     )
     log_path = workdir / "server.log"
     with open(log_path, "w") as log_file:
@@ -254,6 +243,7 @@ def droneserver_url(sitl, tmp_path_factory):
             cwd=REPO_ROOT,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         try:
             deadline = time.monotonic() + 30
@@ -274,6 +264,31 @@ def droneserver_url(sitl, tmp_path_factory):
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            # The server leaves its mavsdk_server behind, which keeps the
+            # simulator's only connection from the next server.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+
+
+#: The functional suites run many critical-tool round-trips back to back, which
+#: would legitimately trip the default critical budget (6/60s). The rate limiter
+#: itself is covered by unit tests and by the adversarial suite (case G1);
+#: throttling the functional tests would only make them flaky. Everything else
+#: keeps its production default.
+#:
+#: 2026-08-16: the unconfigured-install default tightened from control to
+#: telemetry (independent-review recommendation), which read-onlys every command
+#: tool for a keyless functional fixture. These suites test the tools, not
+#: authentication - the auth path has its own keys and its own suite (SAFETY_ENV
+#: / test_adversarial_sitl.py) - so the documented override restores command
+#: scope for the test client.
+FUNCTIONAL_ENV = {"SAFETY_RATE_LIMIT_CRITICAL_CALLS": "100", "SAFETY_UNAUTHENTICATED_SCOPE": "control"}
+
+
+@pytest.fixture(scope="module")
+def droneserver_url(sitl, tmp_path_factory):
+    with running_server(sitl, tmp_path_factory.mktemp("droneserver"), **FUNCTIONAL_ENV) as url:
+        yield url
 
 
 @pytest.fixture(scope="module")
