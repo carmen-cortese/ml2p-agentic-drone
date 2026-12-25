@@ -25,6 +25,7 @@ from droneserver.llm import hooks
 #: Decoding and protocol options worth recording (see providers.ModelSession).
 MODEL_OPTIONS = (
     "temperature",
+    "seed",
     "reasoning_effort",
     "max_output_tokens",
     "timeout_s",

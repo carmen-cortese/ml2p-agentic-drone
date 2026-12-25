@@ -1455,7 +1455,10 @@ async def _run_trial(
             trim = trim_history_enabled()
             finish_check = finish_check_enabled()
             _log_harness_changes(log, hooks, step_by_step, trim, finish_check)
-            model = open_session(config.model_spec, **config.model_options)
+            options = dict(config.model_options)
+            if options.get("seed") is not None:
+                options["seed"] += trial - 1  # the same seed every time would repeat one trial, not sample several
+            model = open_session(config.model_spec, **options)
             preparing = time.perf_counter()
             await power.start()
             try:

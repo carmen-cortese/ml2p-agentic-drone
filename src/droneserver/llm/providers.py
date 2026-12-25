@@ -579,6 +579,7 @@ class ModelSession:
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         raise NotImplementedError
 
@@ -641,6 +642,7 @@ class OpenAICompatibleSession(ModelSession):
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         self.route = route
         self.provider = route.provider.name
@@ -653,6 +655,7 @@ class OpenAICompatibleSession(ModelSession):
         self._tool_choice = tool_choice
         self._endpoint_only = endpoint_only or []
         self._pinned_quantization = pinned_quantization
+        self._seed = seed
         self._messages: list[dict] = []
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         headers.update(route.provider.extra_headers)
@@ -729,6 +732,8 @@ class OpenAICompatibleSession(ModelSession):
             body["temperature"] = self._temperature
         if self._reasoning_effort:
             body["reasoning_effort"] = self._reasoning_effort
+        if self._seed is not None:
+            body["seed"] = self._seed
         if self._max_output_tokens:
             body["max_completion_tokens"] = self._max_output_tokens
         # Sent ALWAYS, never inherited. Providers disagree on the default -
@@ -953,6 +958,7 @@ class AnthropicSession(ModelSession):
         tool_choice: str | None = "auto",
         endpoint_only: list[str] | None = None,
         pinned_quantization: str = "",
+        seed: int | None = None,
     ) -> None:
         self.route = route
         self.provider = route.provider.name
@@ -962,6 +968,8 @@ class AnthropicSession(ModelSession):
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens or 8192
         self._parallel_tool_calls = parallel_tool_calls
+        if seed is not None:
+            raise ProviderError("this provider takes no seed")
         self._tool_choice = tool_choice or "auto"
         self._pinned_quantization = pinned_quantization
         self._system = ""

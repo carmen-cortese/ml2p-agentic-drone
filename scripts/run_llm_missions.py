@@ -250,6 +250,12 @@ def main() -> int:
         "for slow local endpoints instead.",
     )
     parser.add_argument("--temperature", type=float, default=None, help="sampling temperature, if the model takes one")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="sampling seed for trial 1; each later trial adds one. Not every provider honours it",
+    )
     parser.add_argument("--reasoning-effort", default=None, help="reasoning effort, for models that expose it")
     parser.add_argument("--telemetry-interval-s", type=float, default=3.0, help="flight-recorder sampling period")
 
@@ -442,6 +448,11 @@ def main() -> int:
         model_options["temperature"] = args.temperature
     if args.reasoning_effort:
         model_options["reasoning_effort"] = args.reasoning_effort
+    if args.seed is not None:
+        if route.provider.wire == "anthropic":
+            print("ERROR: --seed: this provider takes no seed", file=sys.stderr)
+            return 2
+        model_options["seed"] = args.seed
     if args.model_timeout_s is not None:
         model_options["timeout_s"] = args.model_timeout_s
 
