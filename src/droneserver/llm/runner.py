@@ -1531,7 +1531,8 @@ def _write_trial_files(config: SuiteConfig, result: TrialResult, track: Track, m
         "",
         f"- Verdict from telemetry: **{result.verdict_label}** - {result.reason}",
         f"- The model's own closing verdict: **{run.model_claim if run else 'n/a'}**",
-        f"- Turns: {len(run.turns) if run else 0}; tool calls: {len(run.calls) if run else 0}",
+        f"- Turns: {len(run.turns) if run else 0}; tool calls: {len(run.calls) if run else 0}; "
+        f"longest run of identical calls: {run.longest_identical_calls if run else 0}",
         f"- Model decision time: {run.decision_ms / 1000:.1f} s; command round trips: {run.command_ms / 1000:.1f} s"
         if run
         else "",
@@ -1671,6 +1672,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "model_claim",
                 "claim_matches_telemetry",
                 "stop_reason",
+                "longest_identical_calls",
                 "harness_intervened",
                 "started_utc",
                 "capture_status",
@@ -1713,6 +1715,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     claim,
                     matches,
                     run.stop_reason if run else "",
+                    run.longest_identical_calls if run else 0,
                     r.harness_intervened,
                     _utc(r.started_at) if r.started_at else "",
                     r.capture_status,

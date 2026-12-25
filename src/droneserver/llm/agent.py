@@ -221,6 +221,23 @@ class AgentRun:
         return sum(1 for c in self.calls if c.status == "rejected")
 
     @property
+    def longest_identical_calls(self) -> int:
+        """Longest run of consecutive calls with the same name and arguments.
+
+        A record, never a reason to stop: a model stuck in a loop shows up
+        here, but so does one patiently polling a landing.
+        """
+        longest = streak = 0
+        previous = None
+        for c in self.calls:
+            # Malformed arguments are stored as {}; the error tells them apart.
+            malformed = c.error if c.client_side_rejection == "argument_parse_error" else None
+            key = (c.tool, json.dumps(c.arguments, sort_keys=True, default=str), malformed)
+            streak = streak + 1 if key == previous else 1
+            longest, previous = max(longest, streak), key
+        return longest
+
+    @property
     def model_claim(self) -> str:
         """What the model said about itself: complete, aborted, or neither.
 
