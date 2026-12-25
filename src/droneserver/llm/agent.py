@@ -44,7 +44,13 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from droneserver.llm.hooks import HookContext, PreToolUseHook, run_pre_tool_use
+from droneserver.llm.hooks import (
+    FINISH_REMINDER,
+    MAX_FINISH_REMINDERS,
+    HookContext,
+    PreToolUseHook,
+    run_pre_tool_use,
+)
 from droneserver.llm.mcp_session import CallRecord, ToolSession
 from droneserver.llm.providers import (
     ModelSession,
@@ -158,6 +164,8 @@ class AgentRun:
     #: ``time.monotonic()`` seconds. A request that failed is here too: it used
     #: energy. See energy.py.
     model_windows: list[tuple[float, float]] = field(default_factory=list)
+    #: Turns whose reply was answered with a reminder (``LLM_FINISH_CHECK=1``).
+    reminded_turns: list[int] = field(default_factory=list)
     #: The model server's context window in tokens, or ``None`` if not known.
     context_length: int | None = None
     stop_reason: str = ""
@@ -255,10 +263,11 @@ class AgentRun:
         """Turns whose prompt was shorter than the one before.
 
         The harness only ever adds to the conversation, so something between it
-        and the model took messages out.
+        and the model took messages out. The turn after a reminder is left out:
+        Qwen's prompt format drops earlier thinking when a new user message comes.
         """
         pairs = zip(self.turns, self.turns[1:])
-        return [b.index for a, b in pairs if 0 < b.input_tokens < a.input_tokens]
+        return [b.index for a, b in pairs if 0 < b.input_tokens < a.input_tokens and a.index not in self.reminded_turns]
 
     @property
     def confirmations_demanded(self) -> int:
@@ -323,6 +332,7 @@ async def run_agent(
     pre_tool_use: list[PreToolUseHook] | None = None,
     trim_gated_history: bool = False,
     stop: StopControl | None = None,
+    finish_check: bool = False,
 ) -> AgentRun:
     """Run one mission trial. Returns everything that happened.
 
@@ -336,6 +346,9 @@ async def run_agent(
     reply as sent is kept in ``run.untrimmed_replies``.
 
     ``stop`` lets the operator end the trial by hand (see stop.py).
+
+    ``finish_check`` (``LLM_FINISH_CHECK=1``, see hooks.py): a reply with neither
+    a tool call nor the closing line is answered with a reminder, twice at most.
     """
     stop = stop or StopControl()
     limits = limits or Limits()
@@ -400,6 +413,11 @@ async def run_agent(
             say("turn", record)
 
             if not turn.tool_calls:
+                unfinished = CLOSING_LINE.match(turn.text) is None
+                if finish_check and unfinished and len(run.reminded_turns) < MAX_FINISH_REMINDERS:
+                    run.reminded_turns.append(turn_index)
+                    model.record_user_message(FINISH_REMINDER)
+                    continue
                 run.final_text = turn.text
                 run.stop_reason = "model declared the mission finished"
                 break
@@ -564,6 +582,8 @@ def transcript_lines(run: AgentRun, model_messages: list) -> str:
             if results:
                 for block in results:
                     out.append(f"**Result**\n\n```json\n{_pretty(block.get('content'))}\n```\n")
+            elif content == FINISH_REMINDER:
+                out.append("### Harness reminder\n\n> " + FINISH_REMINDER + "\n")
             else:
                 out.append("### Operator request\n\n> " + _as_text(content).replace("\n", "\n> ") + "\n")
             continue

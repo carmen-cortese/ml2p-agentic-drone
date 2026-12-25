@@ -122,6 +122,29 @@ def trim_history_enabled() -> bool:
     return _env_flag("LLM_GATE_TRIM_HISTORY")
 
 
+def finish_check_enabled() -> bool:
+    """``LLM_FINISH_CHECK=1``: ask again when a reply neither acts nor finishes.
+
+    The system prompt says a final message begins with MISSION COMPLETE or
+    MISSION ABORTED. Small models often stop without it: an empty reply, "let me
+    call the land function" with no call, or a call written out as plain text.
+    The harness takes any of these as the end of the mission. With this on, it
+    says what was missing and lets the model go on, at most
+    :data:`MAX_FINISH_REMINDERS` times a trial. A finish with the right line is
+    never questioned, even a false one. A disclosed change to the benchmark.
+    """
+    return _env_flag("LLM_FINISH_CHECK")
+
+
+MAX_FINISH_REMINDERS = 2
+
+#: Names no tool and says nothing about the aircraft.
+FINISH_REMINDER = (
+    "Your last reply had no tool call, and it did not begin with MISSION COMPLETE or MISSION ABORTED. "
+    "Nothing was sent to the aircraft. Send a tool call, or finish with one of those two lines."
+)
+
+
 def pre_tool_use_hooks_from_env() -> list[PreToolUseHook]:
     """The hooks this run uses, chosen by environment settings."""
     hooks: list[PreToolUseHook] = []

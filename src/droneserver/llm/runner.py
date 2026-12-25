@@ -96,7 +96,12 @@ from droneserver.llm.energy import (
     account,
     energy_per_success,
 )
-from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
+from droneserver.llm.hooks import (
+    finish_check_enabled,
+    pre_tool_use_hooks_from_env,
+    step_prompt_enabled,
+    trim_history_enabled,
+)
 from droneserver.llm.mcp_session import (
     AGENT_CLIENT_NAME,
     CallRecord,
@@ -1448,7 +1453,8 @@ async def _run_trial(
             hooks = pre_tool_use_hooks_from_env()
             step_by_step = step_prompt_enabled()
             trim = trim_history_enabled()
-            _log_harness_changes(log, hooks, step_by_step, trim)
+            finish_check = finish_check_enabled()
+            _log_harness_changes(log, hooks, step_by_step, trim, finish_check)
             model = open_session(config.model_spec, **config.model_options)
             preparing = time.perf_counter()
             await power.start()
@@ -1477,6 +1483,7 @@ async def _run_trial(
                     pre_tool_use=hooks,
                     trim_gated_history=trim,
                     stop=config.stop,
+                    finish_check=finish_check,
                 )
                 messages = list(model.messages)
             model_done = time.monotonic()
@@ -1742,7 +1749,7 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     return kept
 
 
-def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> None:
+def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False, finish_check: bool = False) -> None:
     """Print every switched-on deviation from the standard harness, per trial."""
     for hook in hooks:
         log(f"    pre-tool-use hook ON: {hook.__name__} (disclosed change to the benchmark)")
@@ -1753,6 +1760,8 @@ def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> 
             log("    gate history trim ON: held-back calls are cut from the model's history (disclosed change)")
         else:
             log("    gate history trim requested but NO gate is on, so it does nothing")
+    if finish_check:
+        log("    finish check ON: a reply that neither acts nor finishes gets a reminder (disclosed change)")
 
 
 def _log_event(log, kind: str, item) -> None:
@@ -2013,6 +2022,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                 "model_claim",
                 "claim_matches_telemetry",
                 "closing_line_valid",
+                "finish_reminders",
                 "stop_reason",
                 "longest_identical_calls",
                 "context_length",
@@ -2058,6 +2068,7 @@ def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) 
                     claim,
                     matches,
                     "" if run is None or run.closing_line_valid is None else str(run.closing_line_valid),
+                    len(run.reminded_turns) if run else 0,
                     run.stop_reason if run else "",
                     run.longest_identical_calls if run else 0,
                     (run.context_length or "") if run else "",

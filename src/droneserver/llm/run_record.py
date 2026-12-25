@@ -68,6 +68,7 @@ def _switches() -> dict[str, bool]:
         "LLM_ONE_CALL_PER_TURN": hooks.one_call_per_turn_enabled(),
         "LLM_STEP_PROMPT": hooks.step_prompt_enabled(),
         "LLM_GATE_TRIM_HISTORY": hooks.trim_history_enabled(),
+        "LLM_FINISH_CHECK": hooks.finish_check_enabled(),
     }
 
 

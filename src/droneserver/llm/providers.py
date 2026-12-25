@@ -591,6 +591,10 @@ class ModelSession:
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         raise NotImplementedError
 
+    def record_user_message(self, text: str) -> None:
+        """Answer a reply that held no tool call (``LLM_FINISH_CHECK=1``)."""
+        raise NotImplementedError
+
     def keep_first_tool_call_only(self) -> dict | None:
         """Cut the model's latest reply down to its first tool call, in the history.
 
@@ -688,6 +692,9 @@ class OpenAICompatibleSession(ModelSession):
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         content = result if isinstance(result, str) else json.dumps(result, default=str)
         self._messages.append({"role": "tool", "tool_call_id": call.call_id, "content": content})
+
+    def record_user_message(self, text: str) -> None:
+        self._messages.append({"role": "user", "content": text})
 
     def keep_first_tool_call_only(self) -> dict | None:
         if not self._messages or self._messages[-1].get("role") != "assistant":
@@ -979,6 +986,11 @@ class AnthropicSession(ModelSession):
     def record_tool_result(self, call: ToolCall, result: Any) -> None:
         content = result if isinstance(result, str) else json.dumps(result, default=str)
         self._pending_results.append({"type": "tool_result", "tool_use_id": call.call_id, "content": content})
+
+    def record_user_message(self, text: str) -> None:
+        if self._messages and not self._messages[-1].get("content"):
+            self._messages.pop()  # an empty reply cannot be sent back
+        self._messages.append({"role": "user", "content": text})
 
     def keep_first_tool_call_only(self) -> dict | None:
         if not self._messages or self._messages[-1].get("role") != "assistant":
