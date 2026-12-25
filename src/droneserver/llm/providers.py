@@ -56,6 +56,10 @@ class ProviderNotConfigured(ProviderError):
     """No API key is available for the provider this model needs."""
 
 
+class ProviderTimeout(ProviderError):
+    """No reply within the harness's own per-request limit (``--model-timeout-s``)."""
+
+
 class ProviderQuotaError(ProviderError):
     """The account is out of credit or over quota.
 
@@ -756,6 +760,7 @@ class OpenAICompatibleSession(ModelSession):
         body = self._body(tools)
         wait_ms = 0.0
         last_error = ""
+        timed_out = False
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             clock = time.perf_counter()
             try:
@@ -763,6 +768,7 @@ class OpenAICompatibleSession(ModelSession):
                     self._http.post("/chat/completions", json=body), timeout=self._deadline_s
                 )
             except (httpx.HTTPError, asyncio.TimeoutError) as e:
+                timed_out = isinstance(e, (httpx.ReadTimeout, asyncio.TimeoutError))
                 last_error = (
                     f"no reply within {self._deadline_s:.0f}s"
                     if isinstance(e, asyncio.TimeoutError)
@@ -786,6 +792,7 @@ class OpenAICompatibleSession(ModelSession):
                 # completion_error) and is classified and retried like any other,
                 # rather than becoming a turn in which the model said nothing.
                 last_error = f"HTTP {response.status_code}: {body_error or response.text[:400]}"
+                timed_out = False
                 wait_ms += latency_ms
                 fatal = fatal_provider_error(response.status_code, body_error or response.text, self.route.label)
                 if fatal is not None:
@@ -796,7 +803,7 @@ class OpenAICompatibleSession(ModelSession):
                 backoff = min(2.0**attempt, 20.0)
                 await asyncio.sleep(backoff)
                 wait_ms += backoff * 1000
-        raise ProviderError(f"{self.route.label}: {last_error}")
+        raise (ProviderTimeout if timed_out else ProviderError)(f"{self.route.label}: {last_error}")
 
     def parse_completion(self, payload: dict, latency_ms: float, wait_ms: float, attempts: int) -> ModelTurn:
         """:meth:`_parse`, but refusing a body that is not a completion at all."""
@@ -1018,11 +1025,13 @@ class AnthropicSession(ModelSession):
         body = self._body(tools)
         wait_ms = 0.0
         last_error = ""
+        timed_out = False
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             clock = time.perf_counter()
             try:
                 response = await asyncio.wait_for(self._http.post("/messages", json=body), timeout=self._deadline_s)
             except (httpx.HTTPError, asyncio.TimeoutError) as e:
+                timed_out = isinstance(e, (httpx.ReadTimeout, asyncio.TimeoutError))
                 last_error = (
                     f"no reply within {self._deadline_s:.0f}s"
                     if isinstance(e, asyncio.TimeoutError)
@@ -1043,6 +1052,7 @@ class AnthropicSession(ModelSession):
                 # See the note in OpenAICompatibleSession.next_turn: a 200 with
                 # no completion in it is a failure, not a silent model.
                 last_error = f"HTTP {response.status_code}: {body_error or response.text[:400]}"
+                timed_out = False
                 wait_ms += latency_ms
                 fatal = fatal_provider_error(response.status_code, body_error or response.text, self.route.label)
                 if fatal is not None:
@@ -1053,7 +1063,7 @@ class AnthropicSession(ModelSession):
                 backoff = min(2.0**attempt, 20.0)
                 await asyncio.sleep(backoff)
                 wait_ms += backoff * 1000
-        raise ProviderError(f"{self.route.label}: {last_error}")
+        raise (ProviderTimeout if timed_out else ProviderError)(f"{self.route.label}: {last_error}")
 
     def _parse(self, payload: dict, latency_ms: float, wait_ms: float, attempts: int) -> ModelTurn:
         blocks = payload.get("content") or []

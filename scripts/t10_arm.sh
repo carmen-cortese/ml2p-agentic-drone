@@ -13,6 +13,7 @@
 # override here, no MAPS_URL).
 set -u
 cd /root/droneserver || exit 2
+. scripts/harness_signals.sh
 MODELS="${MODELS:-claude-haiku-4-5-20251001 claude-sonnet-5 claude-opus-5 gpt-5.2 gemini-3.1-pro-preview gemini-3.6-flash gemini-3.5-flash-lite gemini-robotics-er-2-preview grok-4.5 grok-4.20-0309-reasoning grok-4.20-0309-non-reasoning}"
 # T10 turn ceiling (Peter's ruling 2026-08-19: 150, extending the standing refly
 # ruling). A >10-min mission needs more turns than the 90 default: 3.1-pro paced
@@ -38,7 +39,7 @@ export DRONESERVER_RECORDER_API_KEY=$(cat /root/llmuav-recorder.key)
 for model in $MODELS; do
   label="t10n1-$(echo "$model" | tr '/.' '__')"
   echo "############ T10 $model ($(date -u +%FT%TZ)) ############"
-  timeout 5400 /root/.local/bin/uv run python scripts/run_llm_missions.py \
+  run_harness 5400 "PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback" \
       --missions T10 --trials 1 --model "$model" --include-slow \
       --max-turns "$MAX_TURNS" \
       --max-trial-cost-usd "$MAX_TRIAL_COST_USD" \
@@ -53,7 +54,7 @@ for model in $MODELS; do
       --firmware ArduCopter --firmware-version "ArduCopter V4.7.0-dev (c683d8c1) (SITL)" \
       --sitl-host llmuavsitl \
       --dataflash-remote llmuavsitl:/home/dronepilot/ardupilot/ArduCopter/logs \
-      --require-complete-capture \
-      2>&1 | grep -E -A2 "PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback"
+      --require-complete-capture
+  [ "$?" = 6 ] && exit 6
 done
 echo "=== T10 arm finished $(date -u +%FT%TZ) ==="

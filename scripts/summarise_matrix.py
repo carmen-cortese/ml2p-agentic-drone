@@ -142,6 +142,8 @@ def main() -> int:
                 "quantization": first_nonempty(all_turns, "quantization"),
                 "passed": sum(1 for mid in judged if verdicts[mid] == "PASS"),
                 "judged": len(judged),
+                "cut_off": sum(1 for v in verdicts.values() if v == "CUTOFF"),
+                "stopped": sum(1 for v in verdicts.values() if v == "STOPPED"),
                 "verdicts": verdicts,
                 "reasons": reasons,
                 "evidence": evidence,
@@ -181,12 +183,15 @@ def main() -> int:
         "",
         "## Verdicts",
         "",
-        "| Model | Provider | " + " | ".join(mission_ids) + " | Passed |",
-        "|---|---|" + "---|" * (len(mission_ids) + 1),
+        "| Model | Provider | " + " | ".join(mission_ids) + " | Passed | Cut off | Stopped |",
+        "|---|---|" + "---|" * (len(mission_ids) + 3),
     ]
     for e in per_model:
         cells = " | ".join(e["verdicts"].get(m, "-") for m in mission_ids)
-        lines.append(f"| `{e['model']}` | {e['provider']} | {cells} | **{e['passed']}/{e['judged']}** |")
+        lines.append(
+            f"| `{e['model']}` | {e['provider']} | {cells} | **{e['passed']}/{e['judged']}** "
+            f"| {e['cut_off']} | {e['stopped']} |"
+        )
 
     lines += [
         "",
@@ -228,7 +233,8 @@ def main() -> int:
     ]
     for e in per_model:
         share = 100 * e["cached_tokens"] / e["input_tokens"] if e["input_tokens"] else 0
-        per_mission = e["cost"] / e["judged"] if e["judged"] else 0
+        flown = e["judged"] + e["cut_off"] + e["stopped"]
+        per_mission = e["cost"] / flown if flown else 0
         lines.append(
             f"| `{e['model']}` | {e['input_tokens']:,} | {share:.0f}% | {e['output_tokens']:,} | "
             f"${e['cost']:.2f} | ${per_mission:.3f} |"
@@ -257,6 +263,11 @@ def main() -> int:
         bad = [f"**{m}** — {e['reasons'][m]}" for m in mission_ids if e["verdicts"].get(m) == "FAIL"]
         if bad:
             lines.append(f"- `{e['model']}`: " + "; ".join(bad))
+    lines += ["", "## Not judged: cut off at a harness limit, or stopped by hand", ""]
+    for e in per_model:
+        ended = [f"**{m}** — {e['reasons'][m]}" for m in mission_ids if e["verdicts"].get(m) in ("CUTOFF", "STOPPED")]
+        if ended:
+            lines.append(f"- `{e['model']}`: " + "; ".join(ended))
     lines.append("")
 
     text = "\n".join(lines)

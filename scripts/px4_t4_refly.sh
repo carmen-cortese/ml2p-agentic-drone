@@ -85,6 +85,7 @@
 #   TRIALS=1 bash scripts/px4_t4_refly.sh              # rehearsal
 set -u
 cd /root/droneserver || exit 2
+. scripts/harness_signals.sh
 set -a; . /root/llmuav.env; set +a
 export DRONESERVER_API_KEY=$(grep "^SAFETY_API_KEYS=" /etc/droneserver/staging.env | cut -d= -f2- | cut -d, -f1 | cut -d: -f2)
 export DRONESERVER_RECORDER_API_KEY=$(cat /root/llmuav-recorder.key)
@@ -137,7 +138,7 @@ for model in $MODELS; do
   # recorder on its OWN :14657 mirror, both fed only by llmuavpx4's PX4 SITL.
   # T7 is not in this round, but --param-name stays PX4-correct so a
   # MISSIONS=T4,T7 rehearsal does not fail on WPNAV_SPEED.
-  timeout "$PER_MODEL_TIMEOUT" /root/.local/bin/uv run python scripts/run_llm_missions.py \
+  run_harness "$PER_MODEL_TIMEOUT" "^model:|^price:|^budget:|PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback|HARNESS CRASH|passed on" \
       --missions "$MISSIONS" --trials "$TRIALS" --model "$model" \
       --budget-usd "$budget" \
       --url http://127.0.0.1:8090/sse \
@@ -151,9 +152,8 @@ for model in $MODELS; do
       --sitl-host llmuavpx4 \
       --dataflash-remote llmuavpx4:/var/lib/px4-sitl/log \
       --param-name MPC_XY_CRUISE --param-write-value 8.0 \
-      --require-complete-capture \
-      2>&1 | grep -E -A2 "^model:|^price:|^budget:|PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback|HARNESS CRASH|passed on"
-  rc=${PIPESTATUS[0]}
+      --require-complete-capture
+  rc=$?
   case "$rc" in
     0) verdict="all judged missions passed" ;;
     1) verdict="at least one mission FAILED on telemetry evidence" ;;
@@ -166,10 +166,12 @@ for model in $MODELS; do
     #     out - but nothing here is a result about the model, and the vehicle
     #     should be looked at before anything else flies.
     5) verdict="THE HARNESS CRASHED mid-trial - trial recorded VOID; CHECK THE AIRCRAFT" ;;
+    6) verdict="ENDED BY THE OPERATOR - the campaign stops here" ;;
     124) verdict="TIMED OUT after ${PER_MODEL_TIMEOUT}s - trials were cut off" ;;
     *) verdict="unexpected exit" ;;
   esac
   echo "############ end $model (exit $rc: $verdict) $(date -u +%FT%TZ) ############"
+  [ "$rc" = 6 ] && exit 6
   echo
 done
 

@@ -50,8 +50,10 @@ from droneserver.llm.providers import (
     ModelTurn,
     ProviderAuthError,
     ProviderQuotaError,
+    ProviderTimeout,
     ToolSpec,
 )
+from droneserver.llm.stop import TOOL_GRACE_S, StopControl, TrialStopped
 
 
 @dataclass
@@ -160,6 +162,15 @@ class AgentRun:
     #: so the runner abandons the model's remaining trials instead of
     #: rediscovering it once per trial. Holds the reason, for the log.
     provider_unusable: str = ""
+    #: The harness ended the trial at one of its own limits (``Limits``, or the
+    #: per-request model timeout). ``stop_reason`` says which.
+    hit_limit: bool = False
+    #: The operator ended the trial (see stop.py).
+    stopped_by_hand: bool = False
+
+    def cut_off(self, reason: str) -> None:
+        self.hit_limit = True
+        self.stop_reason = reason
 
     # -- roll-ups the report and the CSVs both need -------------------------
 
@@ -221,6 +232,23 @@ class AgentRun:
         return sum(1 for c in self.calls if c.status == "rejected")
 
     @property
+    def longest_identical_calls(self) -> int:
+        """Longest run of consecutive calls with the same name and arguments.
+
+        A record, never a reason to stop: a model stuck in a loop shows up
+        here, but so does one patiently polling a landing.
+        """
+        longest = streak = 0
+        previous = None
+        for c in self.calls:
+            # Malformed arguments are stored as {}; the error tells them apart.
+            malformed = c.error if c.client_side_rejection == "argument_parse_error" else None
+            key = (c.tool, json.dumps(c.arguments, sort_keys=True, default=str), malformed)
+            streak = streak + 1 if key == previous else 1
+            longest, previous = max(longest, streak), key
+        return longest
+
+    @property
     def model_claim(self) -> str:
         """What the model said about itself: complete, aborted, or neither.
 
@@ -250,6 +278,7 @@ async def run_agent(
     cost_of=None,
     pre_tool_use: list[PreToolUseHook] | None = None,
     trim_gated_history: bool = False,
+    stop: StopControl | None = None,
 ) -> AgentRun:
     """Run one mission trial. Returns everything that happened.
 
@@ -261,7 +290,10 @@ async def run_agent(
     a reply with several calls is cut down to its first call in the model's
     history, so the held-back calls are neither answered nor seen again. The
     reply as sent is kept in ``run.untrimmed_replies``.
+
+    ``stop`` lets the operator end the trial by hand (see stop.py).
     """
+    stop = stop or StopControl()
     limits = limits or Limits()
     hooks = list(pre_tool_use or [])
     known = {t.name for t in tools}
@@ -275,26 +307,27 @@ async def run_agent(
     try:
         while True:
             if turn_index >= limits.max_turns:
-                run.stop_reason = f"turn limit ({limits.max_turns}) reached"
+                run.cut_off(f"turn limit ({limits.max_turns}) reached")
                 break
             if time.perf_counter() > deadline:
-                run.stop_reason = f"wall-clock limit ({limits.wall_clock_s:.0f}s) reached"
+                run.cut_off(f"wall-clock limit ({limits.wall_clock_s:.0f}s) reached")
                 break
             # Reasoning tokens the provider reported outside output_tokens are
             # real generated tokens and count against the budget, exactly as
             # they count against the bill.
             total_tokens = run.input_tokens + run.output_tokens + run.uncounted_reasoning_tokens
             if total_tokens > limits.max_total_tokens:
-                run.stop_reason = f"token budget ({limits.max_total_tokens}) exhausted"
+                run.cut_off(f"token budget ({limits.max_total_tokens}) exhausted")
                 break
             if limits.max_cost_usd is not None and cost_of is not None:
                 spent = cost_of(run)
                 if spent >= limits.max_cost_usd:
-                    run.stop_reason = f"per-trial cost ceiling (${limits.max_cost_usd:.2f}) reached at ${spent:.2f}"
+                    run.cut_off(f"per-trial cost ceiling (${limits.max_cost_usd:.2f}) reached at ${spent:.2f}")
                     break
 
             turn_index += 1
-            turn: ModelTurn = await model.next_turn(tools)
+            with stop.interruptible():
+                turn: ModelTurn = await model.next_turn(tools)
             record = TurnRecord(
                 index=turn_index,
                 resolved_model=turn.resolved_model,
@@ -352,7 +385,7 @@ async def run_agent(
                         continue
 
                 if len(run.calls) >= limits.max_tool_calls:
-                    run.stop_reason = f"tool-call limit ({limits.max_tool_calls}) reached"
+                    run.cut_off(f"tool-call limit ({limits.max_tool_calls}) reached")
                     break
 
                 if call.parse_error is not None:
@@ -374,13 +407,20 @@ async def run_agent(
                     }
                     call_record = _client_side(turn_index, seq, call.name, call.arguments, "unknown_tool", result)
                 else:
-                    result, call_record = await mcp.call(
-                        call.name,
-                        call.arguments,
-                        turn=turn_index,
-                        seq=seq,
-                        timeout_s=limits.tool_timeout_s,
-                    )
+                    stop.raise_if_stopped()
+                    started = time.time()
+                    try:
+                        with stop.interruptible(TOOL_GRACE_S):
+                            result, call_record = await mcp.call(
+                                call.name,
+                                call.arguments,
+                                turn=turn_index,
+                                seq=seq,
+                                timeout_s=limits.tool_timeout_s,
+                            )
+                    except TrialStopped as e:  # it was sent, so it is counted
+                        run.calls.append(_interrupted(turn_index, seq, call.name, call.arguments, started, str(e)))
+                        raise
 
                 run.calls.append(call_record)
                 say("call", call_record)
@@ -390,6 +430,13 @@ async def run_agent(
                 break
     except asyncio.CancelledError:
         raise
+    except TrialStopped as e:
+        run.stopped_by_hand = True
+        run.stop_reason = str(e)
+    except ProviderTimeout as e:
+        # Our own --model-timeout-s ran out. A slow model is not a failed one.
+        run.error = f"{type(e).__name__}: {e}"
+        run.cut_off(f"model request limit reached: {e}")
     except ProviderQuotaError as e:
         # Out of credit is not a result about the model. Record it, mark it,
         # and let the runner stop the suite cleanly so it can be resumed.
@@ -426,6 +473,20 @@ def _client_side(turn: int, seq: int, tool: str, arguments: dict, why: str, resu
         error=result.get("error"),
         client_side_rejection=why,
         result=result,
+    )
+
+
+def _interrupted(turn: int, seq: int, tool: str, arguments: dict, started: float, why: str) -> CallRecord:
+    """A call that was sent, and still running when the operator stopped the trial."""
+    return CallRecord(
+        turn=turn,
+        seq=seq,
+        tool=tool,
+        arguments=arguments,
+        started_at=started,
+        wall_ms=(time.time() - started) * 1000,
+        status="interrupted",
+        error=f"{why} before the result arrived",
     )
 
 

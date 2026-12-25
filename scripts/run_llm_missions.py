@@ -51,7 +51,14 @@ tell the outcomes apart without reading prose:
        the harness tried to land the aircraft on its way out - but it cannot
        promise that worked. Nothing here is a result about the model, and
        **the aircraft should be checked before anything else flies**
+``6``  the operator ended the run (Ctrl-C twice, or SIGTERM). Every trial
+       flown so far is in ``missions.csv``. A campaign loop should stop too,
+       not move on to the next model
 =====  =====================================================================
+
+**Stopping by hand.** Ctrl-C once stops the trial being flown: the aircraft is
+landed, the trial is saved as STOPPED, and the next one starts. Ctrl-C again
+ends the run after the landing. See ``droneserver/llm/stop.py``.
 """
 
 import argparse
@@ -81,6 +88,7 @@ from droneserver.llm.runner import (
     SKIPPED,
     HarnessCrash,
     SuiteConfig,
+    TrialResult,
     run_llm_suite,
 )
 from droneserver.llm.spend import (
@@ -97,6 +105,11 @@ from droneserver.llm.spend import (
     price_for,
     with_cache_write_rate,
 )
+
+
+async def fly(config: SuiteConfig) -> list[TrialResult]:
+    with config.stop.handle_signals():
+        return await run_llm_suite(config)
 
 
 def main() -> int:
@@ -497,7 +510,7 @@ def main() -> int:
         return 0
 
     try:
-        results = asyncio.run(run_llm_suite(config))
+        results = asyncio.run(fly(config))
     except HarnessCrash as e:
         # Exit 5 = "our own harness fell over", distinct from a mission failure
         # (1), a bad invocation (2), a dead provider key (3) and a degraded
@@ -508,16 +521,10 @@ def main() -> int:
         print(f"a VOID row was written to {out_dir}/missions.csv; the remaining trials were NOT run.", file=sys.stderr)
         print("CHECK WHERE THE AIRCRAFT IS before starting anything else.", file=sys.stderr)
         return 5
-    flown = [
-        r
-        for r in results
-        if not r.skipped
-        and not r.link_failure
-        and not r.budget_stop
-        and not r.not_evaluated
-        and not r.start_position_unknown
-    ]
+    flown = [r for r in results if r.judged]
     failed = [r for r in flown if not r.passed]
+    cut_off = [r for r in results if r.verdict_label == "CUTOFF"]
+    by_hand = [r for r in results if r.verdict_label == "STOPPED"]
     lost = [r for r in results if r.link_failure]
     stopped = [r for r in results if r.budget_stop]
     void = [r for r in results if r.not_evaluated]
@@ -525,6 +532,8 @@ def main() -> int:
     provider_stop = next((r.provider_stop for r in results if r.provider_stop), "")
     print(f"\nwrote {out_dir}/summary.md")
     print(f"{len(flown) - len(failed)}/{len(flown)} missions passed on telemetry evidence")
+    if cut_off or by_hand:
+        print(f"not in that rate: {len(cut_off)} CUTOFF at a harness limit, {len(by_hand)} STOPPED by hand")
     if lost:
         print(f"{len(lost)} trial(s) lost to a broken drone link (not counted as model results)")
     if stopped:
@@ -548,6 +557,8 @@ def main() -> int:
         print(f"PROVIDER STOP: {provider_stop}", file=sys.stderr)
         print(f"the remaining trials for {route.requested_model} were not run.", file=sys.stderr)
         return 3
+    if config.stop.end_run:
+        return 6
     if failed:
         return 1
     return 4 if capture_failed else 0

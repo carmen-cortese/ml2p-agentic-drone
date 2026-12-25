@@ -76,8 +76,10 @@ while true; do
       pass=$(grep -c "PASS T" "$LOG" 2>/dev/null || echo 0)
       fail=$(grep -c "FAIL T" "$LOG" 2>/dev/null || echo 0)
       void=$(grep -c "VOID" "$LOG" 2>/dev/null || echo 0)
+      cutoff=$(grep -c "CUTOFF T" "$LOG" 2>/dev/null || echo 0)
+      stopped=$(grep -c "STOPPED T" "$LOG" 2>/dev/null || echo 0)
       bash "$NOTIFY" "Campaign FINISHED" \
-        "$done_n models done. PASS $pass / FAIL $fail / VOID $void. Ready for analysis." \
+        "$done_n models done. PASS $pass / FAIL $fail / VOID $void / CUTOFF $cutoff / STOPPED $stopped. Ready for analysis." \
         "default" "checkered_flag"
     else
       bash "$NOTIFY" "Campaign STOPPED unexpectedly" \

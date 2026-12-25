@@ -18,6 +18,7 @@
 # One model at a time, always: they share a single simulated aircraft.
 set -u
 cd /root/droneserver || exit 2
+. scripts/harness_signals.sh
 set -a; . /root/llmuav.env; set +a
 # The control-scope key is the FIRST comma-separated entry's value, not the
 # second colon-field of the whole line: SAFETY_API_KEYS holds several
@@ -118,7 +119,7 @@ for model in $MODELS; do
   # and llm_runs/CHANGELOG-TELEMETRY-CLEAN.md. run_n5_campaign_px4.sh still
   # carries the unresolved note: the PX4 recorder needs its OWN port (NOT this
   # one) before that campaign can fly.
-  timeout "$PER_MODEL_TIMEOUT" /root/.local/bin/uv run python scripts/run_llm_missions.py \
+  run_harness "$PER_MODEL_TIMEOUT" "^model:|^price:|^budget:|PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback|HARNESS CRASH|passed on" \
       --missions "$MISSIONS" --trials "$TRIALS" --model "$model" \
       --budget-usd "$budget" \
       --url http://127.0.0.1:8090/sse \
@@ -138,9 +139,8 @@ for model in $MODELS; do
       ${MAX_TRIAL_COST_USD:+--max-trial-cost-usd "$MAX_TRIAL_COST_USD"} \
       ${MAX_TURNS:+--max-turns "$MAX_TURNS"} \
       ${TRIAL_TIMEOUT_S:+--trial-timeout-s "$TRIAL_TIMEOUT_S"} \
-      ${MAX_TOTAL_TOKENS:+--max-total-tokens "$MAX_TOTAL_TOKENS"} \
-      2>&1 | grep -E -A2 "^model:|^price:|^budget:|PASS |FAIL |VOID|LINK |BUDGET|PROVIDER|spend:|spend on|capture:|degraded|ERROR|Error|Traceback|HARNESS CRASH|passed on"
-  rc=${PIPESTATUS[0]}
+      ${MAX_TOTAL_TOKENS:+--max-total-tokens "$MAX_TOTAL_TOKENS"}
+  rc=$?
   case "$rc" in
     # -A2 above keeps the two lines after a match, so a Traceback shows the
     # exception line that follows it rather than the useless word alone.
@@ -155,10 +155,12 @@ for model in $MODELS; do
     #     out - but nothing here is a result about the model, and the vehicle
     #     should be looked at before anything else flies.
     5) verdict="THE HARNESS CRASHED mid-trial - trial recorded VOID; CHECK THE AIRCRAFT" ;;
+    6) verdict="ENDED BY THE OPERATOR - the campaign stops here" ;;
     124) verdict="TIMED OUT after ${PER_MODEL_TIMEOUT}s - trials were cut off" ;;
     *) verdict="unexpected exit" ;;
   esac
   echo "############ end $model (exit $rc: $verdict) $(date -u +%FT%TZ) ############"
+  [ "$rc" = 6 ] && exit 6
   echo
 done
 

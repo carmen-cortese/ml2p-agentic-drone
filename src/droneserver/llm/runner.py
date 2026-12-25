@@ -81,6 +81,7 @@ from typing import TYPE_CHECKING
 
 from droneserver.benchmark.missions import DEFAULT_CONTEXT
 from droneserver.llm.agent import AgentRun, Limits, run_agent, transcript_lines
+from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
 from droneserver.llm.mcp_session import (
     AGENT_CLIENT_NAME,
     CallRecord,
@@ -89,10 +90,10 @@ from droneserver.llm.mcp_session import (
     MultiServerSession,
     ToolSession,
 )
-from droneserver.llm.hooks import pre_tool_use_hooks_from_env, step_prompt_enabled, trim_history_enabled
 from droneserver.llm.prompts import mission_prompts, system_prompt
 from droneserver.llm.providers import ToolSpec, open_session, resolve_model
 from droneserver.llm.spend import BudgetExceeded, Price, SpendLedger, project_trial_cost_usd
+from droneserver.llm.stop import StopControl, TrialStopped
 from droneserver.llm.verdicts import TRACK_HEADER, Track, Verdict, distance_m, judge
 from droneserver.safety.config import SafetySettings
 from droneserver.safety.middleware import ANCHOR_HEADER
@@ -392,6 +393,17 @@ class TrialResult:
     #: (``not_evaluated``): the aircraft flew, but nothing measured it to the
     #: end, so it is neither a pass nor a failure. See :func:`run_llm_suite`.
     harness_crash: str = ""
+    #: The operator stopped this trial (see stop.py).
+    stopped_by_hand: bool = False
+    #: The trial hit a harness limit before the mission was met. Like a trial
+    #: stopped by hand it is saved in full but not judged: a slow model that ran
+    #: out of time has not been shown to be unable to fly.
+    cut_off: bool = False
+
+    @property
+    def judged(self) -> bool:
+        """Does this trial count towards the pass rate?"""
+        return self.verdict_label in ("PASS", "FAIL")
 
     @property
     def verdict_label(self) -> str:
@@ -403,8 +415,12 @@ class TrialResult:
             return "START"
         if self.link_failure:
             return "LINK"
+        if self.stopped_by_hand:
+            return "STOPPED"
         if self.not_evaluated:
             return "VOID"
+        if self.cut_off:
+            return "CUTOFF"
         return "PASS" if self.passed else "FAIL"
 
 
@@ -476,6 +492,8 @@ class SuiteConfig:
     #: full bundle - which is what the N=5 campaign runs with, because trials
     #: flown without it cannot go in the reproducibility package.
     capture: CaptureConfig | None = None
+    #: How the operator stops a trial or the run (see stop.py).
+    stop: StopControl = field(default_factory=StopControl)
 
 
 # ------------------------------------------------------------------- helpers
@@ -689,6 +707,7 @@ async def _ferry_to_launch(
     tolerance_m: float,
     timeout_s: float,
     log,
+    stop: StopControl | None = None,
 ) -> tuple[float, str]:
     """Put the aircraft back on the run's launch point. ``(distance_m, note)``.
 
@@ -746,7 +765,7 @@ async def _ferry_to_launch(
         )
 
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop and stop.stop_trial):
         here = await _parked_position(harness)
         if here is not None and distance_m(here, launch) <= tolerance_m:
             break
@@ -817,7 +836,22 @@ async def _read_parameter(harness: LiveMCPSession, name: str, attempts: int = 4)
 # ------------------------------------------------------------------ the suite
 
 
+def _survives_a_lost_reader(log):
+    """``log``, minus the crash when nothing is reading it any more.
+
+    ``... | tee run.log`` dies of the same Ctrl-C that stops a trial. Losing the
+    log must not become a harness crash with the aircraft in the air.
+    """
+
+    def say(line: str) -> None:
+        with contextlib.suppress(OSError):
+            log(line)
+
+    return say
+
+
 async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
+    log = _survives_a_lost_reader(log)
     route = resolve_model(config.model_spec)
     agent_version = f"{route.provider.name}:{route.requested_model}"
     ctx = {
@@ -851,8 +885,9 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
     await harness.__aenter__()
     try:
         log(f"[{_utc()}] connecting to {config.url} ...")
-        if not await harness.wait_ready():
-            raise RuntimeError("the server never reported a live drone link")
+        with config.stop.interruptible():
+            if not await harness.wait_ready():
+                raise RuntimeError("the server never reported a live drone link")
         await _settle(harness)
         ctx.update(await _read_home(harness))
         # The launch point is read ONCE and never moves for the rest of the run.
@@ -934,12 +969,13 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                         f"[{_utc()}] budget: ${left:.2f} left on {config.key_id}; this trial is "
                         f"capped at ${projected:.2f}"
                     )
+                config.stop.new_trial()
                 in_flight = (mission_id, trial)
                 result = await _run_trial(
                     config, harness, ctx, prompts[mission_id], mission_id, trial, agent_version, log, pace_until
                 )
                 for attempt in range(config.link_retries):
-                    if not result.link_failure:
+                    if not result.link_failure or config.stop.stop_trial:
                         break
                     if not await _recover_link(config, harness, log):
                         break
@@ -965,6 +1001,10 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                 in_flight = None
                 results.append(result)
                 _record_spend(config, result, log)
+                try:
+                    _write_missions_csv(config, results, route)
+                except OSError as e:  # written again at the end of the run
+                    log(f"[{_utc()}] could not update missions.csv: {e}")
 
                 # How long the NEXT trial must wait for this one's critical-tier
                 # calls to drain out of the rate-limit window. 0 for the many
@@ -1003,8 +1043,14 @@ async def run_llm_suite(config: SuiteConfig, log=print) -> list[TrialResult]:
                     f"[{_utc()}] {result.verdict_label} {mission_id} trial {trial}/{config.trials} "
                     f"in {result.duration_s:.0f}s - {result.reason}"
                 )
+                if config.stop.end_run:
+                    log(f"[{_utc()}] the operator ended the run; the remaining trials are not flown.")
+                    stop_everything = True
+                    break
             if stop_everything:
                 break
+    except TrialStopped:
+        pass  # stopped before the first trial: there is no trial to record
     except BaseException as e:  # noqa: BLE001 - see the guard's docstring below
         crash = e
         results.append(_crash_result(e, in_flight, log))
@@ -1087,6 +1133,10 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
     crash we are cleaning up after skip the landing attempt.
     """
 
+    async def land() -> None:
+        if note := await _settle(harness):
+            log(f"[{_utc()}] {note}")
+
     async def ferry_home() -> None:
         distance, note = await _ferry_to_launch(
             harness,
@@ -1096,6 +1146,7 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
             config.start_tolerance_m,
             float(ctx.get("nav_timeout_s") or 240.0),
             log,
+            config.stop,
         )
         log(
             f"[{_utc()}] run finished with the aircraft {distance:.0f} m from the launch point"
@@ -1110,13 +1161,14 @@ async def _land_and_close(config: SuiteConfig, harness: LiveMCPSession, ctx: dic
 
         await asyncio.to_thread(shutdown_capture_loop)
 
-    steps: list[tuple[str, object]] = [("land and disarm the aircraft", lambda: _settle(harness))]
+    steps: list[tuple[str, object]] = [("land and disarm the aircraft", land)]
     # Leave the aircraft where the run found it. Each model in a campaign is a
     # separate process, so a run that ends 60 m downrange hands that 60 m to the
     # next model as its launch point - the same drift as before, just one run
     # further out. Ending where we started makes the whole campaign start from
     # one place instead of eleven.
-    if config.reset_position_between_trials and ctx.get("launch"):
+    # Not after the operator ended the run: they asked for a landing, not a flight.
+    if config.reset_position_between_trials and ctx.get("launch") and not config.stop.end_run:
         steps.append(("return the aircraft to the launch point", ferry_home))
     steps.append(("close the harness connection", harness.aclose))
     if config.capture is not None:
@@ -1152,6 +1204,8 @@ async def _run_trial(
             link_failure=True,
         )
     await _settle(harness)
+    if config.stop.stop_trial:
+        return _stopped_before_flight(config, mission_id, trial)
 
     ferry_note = ""
     if config.reset_position_between_trials and ctx.get("launch"):
@@ -1163,7 +1217,10 @@ async def _run_trial(
             config.start_tolerance_m,
             float(ctx.get("nav_timeout_s") or 240.0),
             log,
+            config.stop,
         )
+        if config.stop.stop_trial:
+            return _stopped_before_flight(config, mission_id, trial)
         if offset > config.start_tolerance_m:
             where = "an unknown position" if offset == float("inf") else f"{offset:.0f} m from the launch point"
             log(f"[{_utc()}] START {mission_id} trial {trial}: the aircraft is at {where}; not flying")
@@ -1189,7 +1246,11 @@ async def _run_trial(
     # critical budget. Placed after the ferry (whose flight time already counts
     # against the window) and before the recorders start, so the idle wait is
     # not padded into this trial's capture bundle.
-    paced_s = await _pace_for_rate_limit(pace_until, log)
+    try:
+        with config.stop.interruptible():
+            paced_s = await _pace_for_rate_limit(pace_until, log)
+    except TrialStopped:
+        return _stopped_before_flight(config, mission_id, trial)
 
     ctx = {**ctx, **await _trial_origin(harness, ctx)}
     # Stamped on every trial so the correlation that produced the halted
@@ -1249,6 +1310,7 @@ async def _run_trial(
                 cost_of=lambda r: _run_cost(config, r),
                 pre_tool_use=hooks,
                 trim_gated_history=trim,
+                stop=config.stop,
             )
             messages = list(model.messages)
         finally:
@@ -1296,7 +1358,7 @@ async def _run_trial(
     # last armed (see verdicts.height_above_launch_m).
     track = Track(poller.samples, ctx["home"], _as_float(ctx.get("home_amsl_m")))
     link_errors = _link_errors(run.calls)
-    if link_errors >= LINK_ERROR_THRESHOLD:
+    if link_errors >= LINK_ERROR_THRESHOLD and not run.stopped_by_hand:
         log(
             f"[{_utc()}] LINK {mission_id} trial {trial}: the server lost its link to the aircraft "
             f"({link_errors} calls failed at the link layer). Not judging the model on this."
@@ -1326,7 +1388,8 @@ async def _run_trial(
     # A trial with no model behaviour in it is not dressed up as one: neither
     # the harness cut-off note nor the intervention note is about a model that
     # was never reached, and the not_evaluated flag survives both.
-    if not verdict.not_evaluated and not verdict.passed and not run.stop_reason.startswith("model declared"):
+    model_finished = run.stop_reason.startswith("model declared")
+    if not verdict.not_evaluated and not verdict.passed and not model_finished and not run.stopped_by_hand:
         # The model did not choose to stop; we stopped it. Say so in the
         # verdict, because "failed" and "was cut off before it could finish"
         # are different findings and only one of them is about the model.
@@ -1350,6 +1413,15 @@ async def _run_trial(
                 not_evaluated=verdict.not_evaluated,
             )
 
+    if run.stopped_by_hand:
+        # Not a judgement of the model either way, so what the telemetry showed
+        # is kept as a note and not as a verdict.
+        verdict = Verdict(
+            False,
+            f"{run.stop_reason} before the model finished; up to then: {verdict.reason}",
+            verdict.evidence | {"stopped_by_harness": run.stop_reason},
+        )
+
     result = TrialResult(
         mission_id=mission_id,
         trial=trial,
@@ -1368,10 +1440,18 @@ async def _run_trial(
         run=run,
         harness_intervened=intervened,
         not_evaluated=verdict.not_evaluated,
+        stopped_by_hand=run.stopped_by_hand,
+        cut_off=run.hit_limit and not verdict.passed,
         capture_status=capture_status,
     )
     _write_trial_files(config, result, track, messages)
     return result
+
+
+def _stopped_before_flight(config: SuiteConfig, mission_id: str, trial: int) -> TrialResult:
+    """The row for a trial the operator stopped before the model had the controls."""
+    reason = f"{config.stop.reason} before the model was given the controls"
+    return TrialResult(mission_id, trial, False, reason, started_at=time.time(), stopped_by_hand=True)
 
 
 # --------------------------------------------------------- Plan 19 capture
@@ -1440,7 +1520,6 @@ async def _finalize_capture(
     return check.status
 
 
-
 def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     """Show the model only the tools named in ``LLM_TOOL_ALLOWLIST``.
 
@@ -1464,6 +1543,7 @@ def _apply_tool_allowlist(tools: list[ToolSpec], log) -> list[ToolSpec]:
     if missing:
         log(f"    tool allowlist: not on this server (ignored): {', '.join(missing)}")
     return kept
+
 
 def _log_harness_changes(log, hooks, step_by_step: bool, trim: bool = False) -> None:
     """Print every switched-on deviation from the standard harness, per trial."""
@@ -1527,7 +1607,8 @@ def _write_trial_files(config: SuiteConfig, result: TrialResult, track: Track, m
         "",
         f"- Verdict from telemetry: **{result.verdict_label}** - {result.reason}",
         f"- The model's own closing verdict: **{run.model_claim if run else 'n/a'}**",
-        f"- Turns: {len(run.turns) if run else 0}; tool calls: {len(run.calls) if run else 0}",
+        f"- Turns: {len(run.turns) if run else 0}; tool calls: {len(run.calls) if run else 0}; "
+        f"longest run of identical calls: {run.longest_identical_calls if run else 0}",
         f"- Model decision time: {run.decision_ms / 1000:.1f} s; command round trips: {run.command_ms / 1000:.1f} s"
         if run
         else "",
@@ -1630,14 +1711,15 @@ def _cost(config: SuiteConfig, run: AgentRun) -> float | None:
     return None if config.price is None else _run_cost(config, run)
 
 
-def _write_outputs(
-    config: SuiteConfig, results: list[TrialResult], ctx: dict, route, window_start: float, agent_version: str
-) -> None:
-    audit_rows = _read_audit(config.audit_log, window_start)
-    agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
-    _join_audit(results, audit_rows, agent_label)
+def _write_missions_csv(config: SuiteConfig, results: list[TrialResult], route) -> None:
+    """One row per trial so far. Rewritten as each trial finishes.
 
-    with (config.out_dir / "missions.csv").open("w", newline="") as fh:
+    Written beside the old file and swapped in, so a run killed at any moment
+    leaves every finished trial's row on disk.
+    """
+    path = config.out_dir / "missions.csv"
+    partial = path.with_suffix(".csv.partial")
+    with partial.open("w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(
             [
@@ -1666,6 +1748,7 @@ def _write_outputs(
                 "model_claim",
                 "claim_matches_telemetry",
                 "stop_reason",
+                "longest_identical_calls",
                 "harness_intervened",
                 "started_utc",
                 "capture_status",
@@ -1675,11 +1758,7 @@ def _write_outputs(
         for r in results:
             run = r.run
             claim = run.model_claim if run else ""
-            matches = (
-                ""
-                if r.skipped or r.link_failure or r.not_evaluated or r.start_position_unknown or not run
-                else str(_claim_agrees(r.mission_id, claim, r.passed))
-            )
+            matches = "" if not r.judged or not run else str(_claim_agrees(r.mission_id, claim, r.passed))
             cost = _cost(config, run) if run else None
             writer.writerow(
                 [
@@ -1708,12 +1787,23 @@ def _write_outputs(
                     claim,
                     matches,
                     run.stop_reason if run else "",
+                    run.longest_identical_calls if run else 0,
                     r.harness_intervened,
                     _utc(r.started_at) if r.started_at else "",
                     r.capture_status,
                     json.dumps(r.evidence, default=str),
                 ]
             )
+    os.replace(partial, path)
+
+
+def _write_outputs(
+    config: SuiteConfig, results: list[TrialResult], ctx: dict, route, window_start: float, agent_version: str
+) -> None:
+    audit_rows = _read_audit(config.audit_log, window_start)
+    agent_label = f"{AGENT_CLIENT_NAME}/{agent_version}"
+    _join_audit(results, audit_rows, agent_label)
+    _write_missions_csv(config, results, route)
 
     with (config.out_dir / "turns.csv").open("w", newline="") as fh:
         writer = csv.writer(fh)
@@ -1838,20 +1928,19 @@ def _write_summary(config: SuiteConfig, results: list[TrialResult], ctx: dict, r
     # "Judged" excludes trials in which there was nothing to judge: a skip, a
     # broken drone link, or a model the provider never served. Counting any of
     # them as a model failure would put an infrastructure fault in the paper's
-    # results table.
-    ran = [
-        r
-        for r in results
-        if not r.skipped and not r.link_failure and not r.not_evaluated and not r.start_position_unknown
-    ]
+    # results table. Trials stopped by hand or cut off at a limit are not judged
+    # either, but the model did fly them, so their time and tokens are reported.
+    ran = [r for r in results if r.judged]
+    stopped = [r for r in results if r.verdict_label == "STOPPED"]
+    cut_off = [r for r in results if r.verdict_label == "CUTOFF"]
     unplaced = [r for r in results if r.start_position_unknown]
     broken = [r for r in results if r.link_failure]
     void = [r for r in results if r.not_evaluated]
     passed = [r for r in ran if r.passed]
-    runs = [r.run for r in ran if r.run]
+    runs = [r.run for r in ran + stopped + cut_off if r.run]
     decision = [t.decision_latency_ms for run in runs for t in run.turns]
     command = [c.wall_ms for run in runs for c in run.calls if c.status != "client_rejected"]
-    server = [ms for r in ran for ms in r.server_ms_by_call if ms is not None]
+    server = [ms for r in ran + stopped + cut_off for ms in r.server_ms_by_call if ms is not None]
     total_cost = sum(c for c in (_cost(config, run) for run in runs) if c is not None)
 
     lines = [
@@ -1869,6 +1958,7 @@ def _write_summary(config: SuiteConfig, results: list[TrialResult], ctx: dict, r
         f"({sum(1 for r in results if r.skipped)} skipped, {len(broken)} lost to a broken drone link, "
         f"{len(void)} not evaluated, {len(unplaced)} not flown from a verified start)",
         f"- Passed on telemetry evidence: **{len(passed)}/{len(ran)}**",
+        f"- Not in that rate: **{len(cut_off)}** cut off at a harness limit, **{len(stopped)}** stopped by hand",
         "",
         "| Mission | Verdict | Model's own claim | Turns | Tool calls | Model time (s) | Drone time (s) | Reason |",
         "|---|---|---|---|---|---|---|---|",
@@ -1982,6 +2072,18 @@ def _write_summary(config: SuiteConfig, results: list[TrialResult], ctx: dict, r
             "",
         ]
         lines += [f"- **{r.mission_id}.{r.trial}**: {r.reason}" for r in unplaced]
+        lines.append("")
+
+    if cut_off or stopped:
+        lines += [
+            "## Trials that did not run to the end",
+            "",
+            "CUTOFF trials hit a harness limit before the mission was met; STOPPED trials were ended by "
+            "the operator. Neither shows that the model could not fly, so they are left out of the pass "
+            "rate. A model with many of them may still be stuck or slow: read the count beside the rate.",
+            "",
+        ]
+        lines += [f"- **{r.mission_id}.{r.trial}** {r.verdict_label}: {r.reason}" for r in cut_off + stopped]
         lines.append("")
 
     if broken:
