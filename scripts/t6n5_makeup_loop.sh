@@ -10,9 +10,10 @@
 # five T6 trials exist yields the full N=5 with zero protocol drift. Verdicts
 # consolidate across run dirs exactly as the demonstration arm's rounds did.
 #
-# Counts FLOWN trials (verdict PASS/FAIL) in T6 rows of missions.csv across
-# this campaign's run dirs (2026-08-18T22:00Z or later). VOID/START rows do
-# not count toward the five.
+# Counts FLOWN trials (verdict PASS/FAIL/CUTOFF) in T6 rows of missions.csv
+# across this campaign's run dirs (2026-08-18T22:00Z or later). CUTOFF counts
+# because it did fly, and re-flying it would only spend the same again.
+# VOID/START/STOPPED rows do not count toward the five.
 set -u
 cd /root/droneserver || exit 2
 
@@ -30,7 +31,7 @@ for f in glob.glob("/root/droneserver/llm_runs/*_" + label + "/missions.csv"):
     if stamp < cutoff:
         continue
     for r in csv.DictReader(open(f)):
-        if r["mission_id"] == "T6" and r["verdict"] in ("PASS", "FAIL"):
+        if r["mission_id"] == "T6" and r["verdict"] in ("PASS", "FAIL", "CUTOFF"):
             n += 1
 print(n)
 EOF
@@ -49,6 +50,7 @@ for model in $MODELS; do
     MAPS_URL=https://mapstools.googleapis.com/mcp \
     GEOFENCE_RADIUS_M=15000 MAX_TRIAL_COST_USD=12 MAX_TURNS=200 TRIAL_TIMEOUT_S=3600 \
     bash scripts/run_n5_campaign.sh
+    [ "$?" = 6 ] && exit 6  # the operator ended it
     after=$(flown_count "$model")
     if [ "$after" -le "$have" ]; then
       echo "!!! $model: makeup run added no flown trials ($have -> $after) - stopping this model to avoid a loop; investigate" >&2
